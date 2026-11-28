@@ -16,16 +16,23 @@ import (
 // agent opens it with its X25519 key, executes, and seals the ExecResult
 // back to the console's ephemeral reply key. The control plane relays
 // ciphertext only.
-func handleExecFrame(conn *protocol.WSConn, env protocol.Envelope, sem chan struct{}, e2eKey *E2EKeyPair, ctl *sessionCtl) {
+func handleExecFrame(conn *protocol.WSConn, env protocol.Envelope, sem chan struct{}, reg *execRegistry, e2eKey *E2EKeyPair, ctl *sessionCtl) {
 	var sealed protocol.SealedExecCommand
 	if err := json.Unmarshal(env.Payload, &sealed); err == nil && sealed.SealedB64 != "" {
-		handleSealedExec(conn, env, sealed, e2eKey, sem, ctl)
+		handleSealedExec(conn, env, sealed, e2eKey, sem, reg, ctl)
 		return
 	}
-	handleExec(conn, env, sem, ctl)
+	handleExec(conn, env, sem, reg, ctl)
 }
 
-func handleSealedExec(conn *protocol.WSConn, env protocol.Envelope, sealed protocol.SealedExecCommand, e2eKey *E2EKeyPair, sem chan struct{}, ctl *sessionCtl) {
+func handleSealedExec(conn *protocol.WSConn, env protocol.Envelope, sealed protocol.SealedExecCommand, e2eKey *E2EKeyPair, sem chan struct{}, reg *execRegistry, ctl *sessionCtl) {
+	// Cancellable from the moment it is known to be a one-shot command. The
+	// frame is registered before the seal is opened so a cancel that arrives
+	// during that work is not lost; nothing has run yet, and the cancel is
+	// honoured before the command starts.
+	ctrl := &execCancel{}
+	reg.add(env.ReqID, ctrl)
+	defer reg.remove(env.ReqID)
 	inner, err := openSealedCommand(e2eKey, sealed)
 	if err != nil {
 		// Cannot read the command; tell the console in the clear only that
@@ -64,7 +71,7 @@ func handleSealedExec(conn *protocol.WSConn, env protocol.Envelope, sealed proto
 	ctl.announce("exec (sealed): %q", scrubTrace(store, describeCommandText(cmd.Command, cmd.Argv)))
 
 	// Execute with the standard path but capture the result for sealing.
-	res := runCommandResult(cmdPayload, sem)
+	res := runCommandResult(cmdPayload, sem, ctrl)
 	// A refused-because-missing secret re-announces: the store may have
 	// changed since the last announce.
 	if isSecretsRefusal(res) {

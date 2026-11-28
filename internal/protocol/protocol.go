@@ -326,6 +326,24 @@ type SealedExecCommand struct {
 	Timeout   int    `json:"timeout,omitempty"`
 }
 
+// ExecCancel asks an agent to stop one in-flight command (server → agent
+// frame, type "exec_cancel"). The envelope's ReqID identifies the command: it
+// is the same value the control plane sent with the exec frame and expects back
+// in exec_result.
+//
+// Reason is a short display string for the machine's own console (a temporary
+// session) and for the result's error text. It is written by the control plane
+// and is never command output.
+//
+// Cancellation is best effort and idempotent. A command that already finished
+// is ignored; an agent built before this frame logs and ignores it, so the
+// command's timeout remains the bound. This frame is for a caller asking to
+// stop; an agent stopping its own work because the connection died needs no
+// message — it is the absence of a connection.
+type ExecCancel struct {
+	Reason string `json:"reason,omitempty"`
+}
+
 // ---- streaming console ----
 
 // StreamStart initiates a streaming exec session (server → agent frame).

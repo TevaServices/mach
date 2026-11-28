@@ -77,6 +77,12 @@ type Server struct {
 	pushMu        sync.Mutex
 	pendingPushes map[string]*pushWaiter
 
+	// MCP fire-and-poll exec jobs (internal/server/mcpjobs.go). In-memory and
+	// per-process: a restart forgets them, while the audit trail keeps the
+	// durable record. The registry has its own lock and is initialized lazily,
+	// so a Server built as a literal (tests) still works.
+	jobs execJobRegistry
+
 	// global exec policy: server-side block list applied to every client
 	execPolicy execPolicy
 
@@ -204,6 +210,10 @@ func New(st *store.Store, br *broker.Broker, org, keyPath string) *Server {
 					log.Printf("server: approval cleanup: removed %d", an)
 				}
 				s.sweepApprovalWaiters()
+				// Retained MCP job results age out on the same tick. Polls
+				// sweep lazily too; this is what bounds a registry nobody
+				// comes back for.
+				s.jobs.sweep()
 			case <-pt.C:
 				s.pollPolicyOnce()
 			}
