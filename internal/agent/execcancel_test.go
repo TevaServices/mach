@@ -17,11 +17,12 @@ import (
 // announce they started (a marker file) and then sleep. The marker is what makes
 // "the command had started" an observable fact rather than a race with the
 // cancel.
+//
+// Callers must guard with requireUnixProcessGroups FIRST: this runs inside the
+// goroutine that executes the command, and t.Skip from there ends only that
+// goroutine, leaving the test to fail on the marker that was never written.
 func sleeperPayload(t *testing.T, marker string) []byte {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("process-group termination is unix; the Windows path is CommandContext's own kill")
-	}
 	payload, err := json.Marshal(protocol.ExecCommand{
 		Argv: []string{"/bin/sh", "-c", fmt.Sprintf("touch %q; sleep 60", marker)},
 		// Long enough that a command which was NOT stopped cannot finish inside
@@ -32,6 +33,17 @@ func sleeperPayload(t *testing.T, marker string) []byte {
 		t.Fatalf("marshal: %v", err)
 	}
 	return payload
+}
+
+// requireUnixProcessGroups gates the fixtures that need a real POSIX shell and
+// process-group kill. It must be called from the test's own goroutine: a Skip
+// issued inside the exec goroutine ends only that goroutine, so the test would
+// carry on and fail on a marker the command never got to write.
+func requireUnixProcessGroups(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("process-group termination is unix; the Windows path is CommandContext's own kill")
+	}
 }
 
 func waitForFile(t *testing.T, path string) {
@@ -62,6 +74,7 @@ func waitResult(t *testing.T, done <-chan protocol.ExecResult) protocol.ExecResu
 // A cancel frame names one ReqID; the matching command stops and reports the
 // Ctrl-C status, not a timeout.
 func TestExecCancelStopsRunningCommand(t *testing.T) {
+	requireUnixProcessGroups(t)
 	marker := filepath.Join(t.TempDir(), "started")
 	ctrl := &execCancel{}
 	reg := newExecRegistry()
@@ -110,6 +123,7 @@ func TestExecCancelBeforeStartSkipsTheCommand(t *testing.T) {
 // The connection ending stops every command on it. This is what keeps this
 // machine from working for a caller that can no longer receive the result.
 func TestExecRegistryCancelAllStopsEveryCommand(t *testing.T) {
+	requireUnixProcessGroups(t)
 	dir := t.TempDir()
 	reg := newExecRegistry()
 	type run struct {
