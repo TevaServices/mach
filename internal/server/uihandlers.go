@@ -267,6 +267,10 @@ func (s *Server) uiSetBlock(w http.ResponseWriter, r *http.Request, sess uiSessi
 	}
 	s.auditUIAction(name, action, sess.Ident, blockVerb(blocked)+" via the web UI")
 	s.logf("ui: machine %s: %q (by %q)", blockVerb(blocked), name, sess.Ident.Subject)
+	if id, ok := machineViewID(r); ok {
+		s.machineRefreshOrRedirect(w, r, sess, id, action+"ed")
+		return
+	}
 	s.refreshOrRedirect(w, r, sess, action+"ed")
 }
 
@@ -288,6 +292,10 @@ func (s *Server) handleUIRevoke(w http.ResponseWriter, r *http.Request, sess uiS
 	}
 	s.auditUIAction(name, "revoke", sess.Ident, "revoked via the web UI — name and key stay reserved")
 	s.logf("ui: machine revoked: %q (by %q)", name, sess.Ident.Subject)
+	if id, ok := machineViewID(r); ok {
+		s.machineRefreshOrRedirect(w, r, sess, id, "revoked")
+		return
+	}
 	s.refreshOrRedirect(w, r, sess, "revoked")
 }
 
@@ -312,13 +320,21 @@ func (s *Server) handleUIDelete(w http.ResponseWriter, r *http.Request, sess uiS
 	// the Delete button, the one action that must not be reachable by a misclick,
 	// was the one that stranded you. TestUIDeleteRequiresTypedName only ever
 	// exercised the htmx path, which is why it stayed green.
+	machineID, fromMachine := machineViewID(r)
 	confirmName := r.PostFormValue("confirm_name")
 	if r.PostFormValue("confirm") != "1" || confirmName != name {
 		data := deleteConfirmData{
-			Name: name, Online: m.Name != "" && s.agentOnline(name), CSRF: sess.CSRF,
+			ID: machineID, Name: name, Online: m.Name != "" && s.agentOnline(name), CSRF: sess.CSRF,
 		}
 		if r.Header.Get("HX-Request") != "" {
-			s.renderFragment(w, sess, uiTmpl, "deleteconfirm", data)
+			define := "deleteconfirm"
+			if fromMachine {
+				// The machine page's confirmation carries view/id back, so the
+				// confirming POST also knows to leave for the fleet rather than
+				// refreshing a row that is about to disappear.
+				define = "machinedeleteconfirm"
+			}
+			s.renderFragment(w, sess, uiTmpl, define, data)
 			return
 		}
 		s.renderPage(w, http.StatusOK, sess, "", "Delete "+name, uiTmpl, "deleteconfirmpage", data)
@@ -335,7 +351,26 @@ func (s *Server) handleUIDelete(w http.ResponseWriter, r *http.Request, sess uiS
 	// discoverable through /v1/audit?machine=<name>.
 	s.auditUIAction(name, "delete machine", sess.Ident, "deleted via the web UI — name and key freed")
 	s.logf("ui: machine deleted: %q (by %q) — name and key are free to re-enroll", name, sess.Ident.Subject)
+	if fromMachine {
+		// The machine page no longer exists: both paths land on the fleet with
+		// the same notice. htmx follows HX-Redirect instead of swapping a
+		// fragment into a page whose machine is gone.
+		redirectToFleet(w, r, "deleted")
+		return
+	}
 	s.refreshOrRedirect(w, r, sess, "deleted")
+}
+
+// redirectToFleet sends the browser to the fleet listing after an action that
+// removed the page it came from. htmx follows HX-Redirect; a plain form post
+// gets the usual 303.
+func redirectToFleet(w http.ResponseWriter, r *http.Request, noticeCode string) {
+	if r.Header.Get("HX-Request") != "" {
+		w.Header().Set("HX-Redirect", "/ui?n="+noticeCode)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.Redirect(w, r, "/ui?n="+noticeCode, http.StatusSeeOther)
 }
 
 // refreshOrRedirect answers the way the caller can consume: an htmx request gets

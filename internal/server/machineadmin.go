@@ -297,6 +297,9 @@ func (s *Server) handleDeleteMachine(w http.ResponseWriter, r *http.Request, key
 // included: delete is the only way to free a revoked machine's name, so a
 // listing that hid them would make the recovery path unreachable.
 type fleetRow struct {
+	// ID is the database row id, used for the /ui/machine/{id} link. It is a
+	// number, so an agent-controlled name never has to be put in a URL.
+	ID       int64
 	Name     string
 	Hostname string
 	OS       string
@@ -329,7 +332,7 @@ func (s *Server) fleetRows() ([]fleetRow, error) {
 	rows := make([]fleetRow, 0, len(machines))
 	for _, m := range machines {
 		rows = append(rows, fleetRow{
-			Name: m.Name, Hostname: m.Hostname, OS: m.OS, Arch: m.Arch,
+			ID: m.ID, Name: m.Name, Hostname: m.Hostname, OS: m.OS, Arch: m.Arch,
 			AgentVer:  m.AgentVer,
 			AgentSkew: m.AgentVer != "" && m.AgentVer != version.Version,
 			Online:    online[m.Name],
@@ -362,7 +365,7 @@ func (s *Server) fleetRowsFor(sess uiSession) ([]fleetRow, error) {
 			continue
 		}
 		rows = append(rows, fleetRow{
-			Name: m.Name, Hostname: m.Hostname, OS: m.OS, Arch: m.Arch,
+			ID: m.ID, Name: m.Name, Hostname: m.Hostname, OS: m.OS, Arch: m.Arch,
 			AgentVer:  m.AgentVer,
 			AgentSkew: m.AgentVer != "" && m.AgentVer != version.Version,
 			Online:    online[m.Name],
