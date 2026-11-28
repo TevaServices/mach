@@ -29,13 +29,17 @@ import (
 // prompts, all come off this one buffer in order.
 var bootStdin = bufio.NewReader(os.Stdin)
 
-// readLineErr reads one line off bootStdin without the trailing newline.
+// readLineErr reads one line off bootStdin without its line ending. The
+// ending is "\n" on a unix terminal and "\r\n" from a Windows console, so
+// BOTH are stripped: leaving the "\r" behind made a plain ENTER arrive as a
+// one-character line, which the guard below reads as a typed answer and
+// aborts on (Windows "did not confirm with ENTER" — the prompt never worked).
 func readLineErr() (string, error) {
 	line, err := bootStdin.ReadString('\n')
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSuffix(line, "\n"), nil
+	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), nil
 }
 
 // readLine is readLineErr for the prompts, which treat EOF as empty.

@@ -15,7 +15,9 @@ func TestConfirmTrustedOrigin(t *testing.T) {
 		wantErr string
 	}{
 		{"enter proceeds", "\n", ""},
+		{"enter proceeds on a Windows console (CRLF)", "\r\n", ""},
 		{"typed word refuses", "no\n", "aborted"},
+		{"typed word refuses on a Windows console (CRLF)", "no\r\n", "aborted"},
 		{"typed space refuses", " \n", "aborted"},
 		{"eof refuses", "", "aborted"},
 	}
