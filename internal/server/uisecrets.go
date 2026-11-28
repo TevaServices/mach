@@ -21,7 +21,17 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+
+	"github.com/TevaServices/mach/internal/store"
 )
+
+// uiSecretMachine is one machine a secret is known to live on, as a link
+// target. The id is the numeric row id: a machine's name is agent-reported and
+// never has to be handed to the browser as a URL.
+type uiSecretMachine struct {
+	ID   int64
+	Name string
+}
 
 // uiSecretRow is one registry row as the page renders it. There is nothing
 // secret in it by construction — the row type has no value field, which is
@@ -32,6 +42,12 @@ type uiSecretRow struct {
 	CreatedAt  string
 	CreatedBy  string
 	LastSeenAt string
+	// Machines is the recorded placement: which machine stores this name.
+	// Empty means the control plane has no placement for it — a row written
+	// before placements existed, or by an org-wide registry path that never
+	// learned a machine — and the page says "not recorded" rather than
+	// guessing.
+	Machines []uiSecretMachine
 }
 
 // machineSealInfo is what the browser needs to seal a value to one machine.
@@ -95,33 +111,49 @@ func (s *Server) handleUISecrets(w http.ResponseWriter, r *http.Request, sess ui
 	s.renderPage(w, http.StatusOK, sess, data.Notice, "Secrets", uiTmpl, "secrets", data)
 }
 
+// secretRowFromInfo copies the registry columns; secretRowsFor attaches the
+// machines separately, because the placement is a different fact with a
+// different lifetime.
+func secretRowFromInfo(si store.SecretInfo) uiSecretRow {
+	return uiSecretRow{Org: si.Org, Name: si.Name, CreatedAt: si.CreatedAt, CreatedBy: si.CreatedBy, LastSeenAt: si.LastSeenAt}
+}
+
 // secretRowsFor is the registry listing a session may see: a superadmin sees
 // every org's rows (with the org column), everyone else sees only the orgs
 // they are a member of — the same filter fleetRowsFor applies to machines,
 // because a tenant boundary that holds for machines must hold for the
-// metadata about them too.
+// metadata about them too. Each row carries the machines recorded as holding
+// it, when the control plane has a placement.
 func (s *Server) secretRowsFor(sess uiSession) ([]uiSecretRow, error) {
 	all, err := s.st.ListSecrets("")
 	if err != nil {
 		return nil, err
 	}
-	if sess.isSuper() {
-		out := make([]uiSecretRow, 0, len(all))
-		for _, si := range all {
-			out = append(out, uiSecretRow(si))
-		}
-		return out, nil
+	placements, err := s.st.ListSecretPlacements("")
+	if err != nil {
+		return nil, err
 	}
-	member := map[string]bool{}
-	for _, o := range sess.memberOrgs() {
-		member[o] = true
+	bySecret := map[string][]uiSecretMachine{}
+	for _, p := range placements {
+		k := p.Org + "\x00" + p.Name
+		bySecret[k] = append(bySecret[k], uiSecretMachine{ID: p.MachineID, Name: p.Machine})
+	}
+	visible := func(org string) bool { return true }
+	if !sess.isSuper() {
+		member := map[string]bool{}
+		for _, o := range sess.memberOrgs() {
+			member[o] = true
+		}
+		visible = func(org string) bool { return member[org] }
 	}
 	out := make([]uiSecretRow, 0, len(all))
 	for _, si := range all {
-		if !member[si.Org] {
+		if !visible(si.Org) {
 			continue
 		}
-		out = append(out, uiSecretRow{Org: si.Org, Name: si.Name, CreatedAt: si.CreatedAt, CreatedBy: si.CreatedBy, LastSeenAt: si.LastSeenAt})
+		row := secretRowFromInfo(si)
+		row.Machines = bySecret[si.Org+"\x00"+si.Name]
+		out = append(out, row)
 	}
 	return out, nil
 }
@@ -245,10 +277,21 @@ func (s *Server) handleUISecretDelete(w http.ResponseWriter, r *http.Request, se
 	}
 
 	confirmName := r.PostFormValue("confirm_name")
+	machineID, fromMachine := machineViewID(r)
 	if r.PostFormValue("confirm") != "1" || confirmName != name {
-		data := secretDeleteConfirmData{Org: org, Name: name, CSRF: sess.CSRF}
+		data := secretDeleteConfirmData{Org: org, Name: name, CSRF: sess.CSRF, ID: machineID}
 		if r.Header.Get("HX-Request") != "" {
-			s.renderFragment(w, sess, uiTmpl, "secretdeleteconfirm", data)
+			define := "secretdeleteconfirm"
+			if fromMachine {
+				// Opened from a machine page: the confirmation carries the
+				// view/id back, and cancels into that page's own panel.
+				define = "machinesecretdeleteconfirm"
+			}
+			s.renderFragment(w, sess, uiTmpl, define, data)
+			return
+		}
+		if fromMachine {
+			s.renderPage(w, http.StatusOK, sess, "", "Delete secret "+name, uiTmpl, "machinesecretdeleteconfirmpage", data)
 			return
 		}
 		s.renderPage(w, http.StatusOK, sess, "", "Delete secret "+name, uiTmpl, "secretdeleteconfirmpage", data)
@@ -261,6 +304,13 @@ func (s *Server) handleUISecretDelete(w http.ResponseWriter, r *http.Request, se
 		return
 	}
 	s.logf("ui: secret %q deleted from org %q (by %q)", name, org, sess.Ident.Subject)
+	if fromMachine {
+		// The name is gone from the org registry and from every reachable
+		// machine, so the machine page's list changed. Stay on that page; the
+		// htmx path can also show the fan-out summary.
+		s.machineRespond(w, r, sess, machineID, uiNoticeText("secretdeleted")+" "+msg, "secretdeleted")
+		return
+	}
 	// The fixed sentences agree on both paths; the htmx path carries the
 	// per-machine summary in addition, where a page swap can show it.
 	s.secretsRefresh(w, r, sess, uiNoticeText("secretdeleted")+" "+msg, "secretdeleted")
@@ -284,11 +334,13 @@ func (s *Server) secretsRefresh(w http.ResponseWriter, r *http.Request, sess uiS
 }
 
 // secretDeleteConfirmData carries the typed-name confirmation, the same shape
-// the machine delete confirmation uses.
+// the machine delete confirmation uses. ID is set only when the confirmation
+// was opened from a machine page, so the confirming POST can return there.
 type secretDeleteConfirmData struct {
 	Org  string
 	Name string
 	CSRF string
+	ID   int64
 }
 
 // jsonForPage marshals the seal-info map for the page's data attribute.

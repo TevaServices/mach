@@ -48,6 +48,10 @@ type fleetData struct {
 }
 
 type deleteConfirmData struct {
+	// ID is set only when the confirmation was opened from a machine page; it
+	// rides back on the confirming POST so the handler can leave for the fleet
+	// instead of refreshing a machine that no longer exists.
+	ID     int64
 	Name   string
 	Online bool
 	CSRF   string
@@ -128,7 +132,7 @@ const shellSource = `<!doctype html>
 {{if not .Public}}<a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header"><nav aria-label="Main">
   <span class="nav-links">
-    <a href="/ui" {{if eq .Page "fleet"}}aria-current="page"{{end}}>Fleet</a>
+    <a href="/ui" {{if or (eq .Page "fleet") (eq .Page "machine")}}aria-current="page"{{end}}>Fleet</a>
     <a href="/ui/secrets" {{if eq .Page "secrets"}}aria-current="page"{{end}}>Secrets</a>
     <a href="/ui/orgs" {{if or (eq .Page "orgs") (eq .Page "orgmember")}}aria-current="page"{{end}}>Orgs</a>
   </span>
@@ -210,7 +214,7 @@ const fleetInnerSource = `{{define "fleettable"}}
   <tbody>
   {{range .Rows}}
     <tr id="m-{{.Name}}">
-      <td><code>{{.Name}}</code><div class="muted">{{.Hostname}}</div></td>
+      <td><a href="/ui/machine/{{.ID}}"><code>{{.Name}}</code></a><div class="muted">{{.Hostname}}</div></td>
       <td>
         {{if .Revoked}}<span class="badge revoked">revoked</span>
         {{else if .Blocked}}<span class="badge blocked">blocked</span>{{end}}
@@ -581,7 +585,7 @@ const memberSource = `{{define "orgmember"}}
 <caption class="sr-only">Machines enrolled under this org's prefix</caption>
 <thead><tr><th scope="col">Machine</th><th scope="col">State</th><th scope="col">Platform</th></tr></thead><tbody>
 {{range .Machines}}
-<tr><td><code>{{.Name}}</code><div class="muted">{{.Hostname}}</div></td>
+<tr><td><a href="/ui/machine/{{.ID}}"><code>{{.Name}}</code></a><div class="muted">{{.Hostname}}</div></td>
 <td>{{if .Revoked}}<span class="badge revoked">revoked</span>
 {{else if .Blocked}}<span class="badge blocked">blocked</span>{{end}}
 {{if .Online}}<span class="badge online">online</span>{{else}}<span class="badge offline">offline</span>{{end}}</td>
@@ -656,16 +660,17 @@ refused rather than sent some weaker way.</p>
 {{else}}
   <div class="table-scroll" role="region" aria-label="Registered secrets" tabindex="0">
   <table>
-  <caption class="sr-only">Secret names registered on this control plane, with their provenance. Values never appear — there are no value fields.</caption>
+  <caption class="sr-only">Secret names registered on this control plane, the machines they are known to live on, and their provenance. Values never appear — there are no value fields.</caption>
   <thead><tr>
     {{if .Super}}<th scope="col">Org</th>{{end}}
-    <th scope="col">Name</th><th scope="col">Registered</th><th scope="col">By</th><th scope="col">Last seen</th><th scope="col">Actions</th>
+    <th scope="col">Name</th><th scope="col">Machines</th><th scope="col">Registered</th><th scope="col">By</th><th scope="col">Last seen</th><th scope="col">Actions</th>
   </tr></thead>
   <tbody>
   {{range .Rows}}
     <tr>
       {{if $.Super}}<td><code>{{.Org}}</code></td>{{end}}
       <td><code>{{.Name}}</code></td>
+      <td>{{if .Machines}}{{range $i, $m := .Machines}}{{if $i}}, {{end}}<a href="/ui/machine/{{.ID}}"><code>{{.Name}}</code></a>{{end}}{{else}}<span class="muted">not recorded</span>{{end}}</td>
       <td class="muted">{{.CreatedAt}}</td>
       <td class="muted">{{if .CreatedBy}}{{.CreatedBy}}{{else}}-{{end}}</td>
       <td class="muted">{{if .LastSeenAt}}{{.LastSeenAt}}{{else}}-{{end}}</td>
@@ -683,6 +688,10 @@ refused rather than sent some weaker way.</p>
   {{end}}
   </tbody></table>
   </div>
+  <p class="muted">The Machines column is where this control plane last recorded the
+  name: a successful push, or the machine's own announcement of what it holds.
+  &ldquo;Not recorded&rdquo; (or a name with no machine) means no placement is
+  known yet — not that no machine holds the value.</p>
   <p class="muted">Delete asks every reachable machine of the org to drop the value and
   removes the name from this registry. A machine that is offline keeps its
   value until it reconnects or the box is cleaned with
@@ -780,6 +789,207 @@ const secretDeleteConfirmPageSource = `{{define "secretdeleteconfirmpage"}}
 </div>
 {{end}}`
 
+// machineSource is one machine's details page. It carries the same actions the
+// fleet row does — block/unblock, revoke, delete — but targets this page's own
+// content, so an action refreshes the details the operator is looking at
+// instead of sending them back to the fleet. Delete keeps its typed-name
+// confirmation and, because it removes the page it was invoked from, ends on
+// the fleet with the notice. The secret table is the recorded placement —
+// names and the last evidence for each, with no value field — which is what
+// lets the page render a machine that is offline.
+const machineSource = `{{define "machine"}}
+<div id="machine-main">
+<p><a href="/ui">&larr; Fleet</a></p>
+<div class="panel">
+  <p><code>{{.Name}}</code>
+    <span class="muted">in org <code>{{.Org}}</code></span></p>
+  <p>
+    {{if .Revoked}}<span class="badge revoked">revoked</span>
+    {{else if .Blocked}}<span class="badge blocked">blocked</span>{{end}}
+    {{if .Temporary}}<span class="badge pinned">temporary</span>{{end}}
+    {{if .Online}}<span class="badge online">online</span>
+    {{else}}<span class="badge offline">offline</span>{{end}}
+  </p>
+  <dl>
+    <dt>Hostname</dt><dd>{{if .Hostname}}{{.Hostname}}{{else}}-{{end}}</dd>
+    <dt>Platform</dt><dd>{{if .OS}}{{.OS}}/{{.Arch}}{{else}}-{{end}}</dd>
+    <dt>Agent</dt><dd>{{if .AgentVer}}{{.AgentVer}}{{if .AgentSkew}} <span class="badge" title="this agent reports a different version than this control plane">differs</span>{{end}}{{else}}-{{end}}</dd>
+    <dt>Enrolled</dt><dd>{{.CreatedAt}}</dd>
+  </dl>
+</div>
+
+<h2>Actions</h2>
+<div class="panel">
+<div class="row-actions">
+{{if not .Revoked}}
+  {{if .Blocked}}
+  <form class="inline" method="post" action="/ui/unblock" hx-post="/ui/unblock" hx-target="#machine-main" hx-swap="outerHTML">
+    <input type="hidden" name="machine" value="{{.Name}}">
+    <input type="hidden" name="view" value="machine">
+    <input type="hidden" name="id" value="{{.ID}}">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <button type="submit">Unblock</button>
+  </form>
+  {{else}}
+  <form class="inline" method="post" action="/ui/block" hx-post="/ui/block" hx-target="#machine-main" hx-swap="outerHTML">
+    <input type="hidden" name="machine" value="{{.Name}}">
+    <input type="hidden" name="view" value="machine">
+    <input type="hidden" name="id" value="{{.ID}}">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <button type="submit">Block</button>
+  </form>
+  {{end}}
+  <form class="inline" method="post" action="/ui/revoke" hx-post="/ui/revoke" hx-target="#machine-main" hx-swap="outerHTML"
+        hx-confirm="Revoke {{.Name}}? Its agent is told to retire and its key stops working. The machine can come back by enrolling again under this same name — or use Delete to remove it and free the name for a different machine.">
+    <input type="hidden" name="machine" value="{{.Name}}">
+    <input type="hidden" name="view" value="machine">
+    <input type="hidden" name="id" value="{{.ID}}">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <button type="submit" class="danger">Revoke</button>
+  </form>
+{{end}}
+  <form class="inline" method="post" action="/ui/delete" hx-post="/ui/delete" hx-target="#machine-confirm" hx-swap="innerHTML">
+    <input type="hidden" name="machine" value="{{.Name}}">
+    <input type="hidden" name="view" value="machine">
+    <input type="hidden" name="id" value="{{.ID}}">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <button type="submit" class="danger">Delete</button>
+  </form>
+</div>
+<div id="machine-confirm"></div>
+</div>
+
+<h2>Secrets on this machine</h2>
+<p class="muted">Names only. A secret's value lives in this machine's own store;
+the control plane records a name here when a push succeeds or the machine
+announces what it holds, and never receives the value. The list is the last
+recorded evidence — a local <code>mach secrets remove</code> shows up at the
+machine's next announcement. Delete removes the name from this org's registry
+and asks every reachable machine of the org to drop it, not just this one.</p>
+{{if not .Secrets}}
+  <p class="muted">No secret names are recorded for this machine.</p>
+{{else}}
+  <div class="table-scroll" role="region" aria-label="Secrets on this machine" tabindex="0">
+  <table>
+  <caption class="sr-only">Secret names this control plane knows this machine holds, with the org-wide delete action. There are no value fields.</caption>
+  <thead><tr><th scope="col">Name</th><th scope="col">Last seen</th><th scope="col">Actions</th></tr></thead>
+  <tbody>
+  {{range .Secrets}}
+    <tr>
+      <td><code>{{.Name}}</code></td>
+      <td class="muted">{{if .LastSeenAt}}{{.LastSeenAt}}{{else}}-{{end}}</td>
+      <td>
+        <div class="row-actions">
+        <form class="inline" method="post" action="/ui/secrets/delete" hx-post="/ui/secrets/delete" hx-target="#machine-secret-confirm" hx-swap="innerHTML">
+          <input type="hidden" name="org" value="{{$.Org}}">
+          <input type="hidden" name="name" value="{{.Name}}">
+          <input type="hidden" name="view" value="machine">
+          <input type="hidden" name="id" value="{{$.ID}}">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <button type="submit" class="danger">Delete</button>
+        </form>
+        </div>
+      </td>
+    </tr>
+  {{end}}
+  </tbody></table>
+  </div>
+{{end}}
+<div id="machine-secret-confirm"></div>
+</div>
+{{end}}`
+
+// machineActionSource is an action's response on the machine page: the
+// refreshed page content plus the notice, out of band — the same shape every
+// other action response uses.
+const machineActionSource = `{{define "machineaction"}}{{template "noticeoob" .}}{{template "machine" .}}{{end}}`
+
+// machineDeleteConfirmSource is the typed-name confirmation, opened into the
+// machine page's own panel. It is a near-copy of deleteConfirmSource for the
+// same reason deleteConfirmPageSource is: this one must carry the machine page's
+// view/id back (so a confirmed delete leaves for the fleet rather than
+// refreshing a row that is gone) and must cancel into #machine-confirm.
+const machineDeleteConfirmSource = `{{define "machinedeleteconfirm"}}
+<div class="panel">
+  <p>This removes <code>{{.Name}}</code> and its key. The name is freed for
+  re-enrollment; audit rows are kept.</p>
+  {{if .Online}}
+  <p class="muted">The agent is connected and will be told to retire.</p>
+  {{else}}
+  <p class="muted">The agent is offline, so it cannot be told — it will keep
+  retrying until stopped on the host.</p>
+  {{end}}
+  <form method="post" action="/ui/delete" hx-post="/ui/delete" hx-target="#machine-main" hx-swap="outerHTML">
+    <input type="hidden" name="machine" value="{{.Name}}">
+    <input type="hidden" name="view" value="machine">
+    <input type="hidden" name="id" value="{{.ID}}">
+    <input type="hidden" name="confirm" value="1">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label>Type <code>{{.Name}}</code> to confirm
+      <input type="text" name="confirm_name" autocomplete="off" autofocus></label>
+    <p class="row-actions">
+      <button class="btn-primary" type="submit">Delete permanently</button>
+      <button type="button" hx-get="/ui/confirm/clear" hx-target="#machine-confirm"
+              hx-swap="innerHTML" hx-params="none">Cancel</button>
+    </p>
+  </form>
+</div>
+{{end}}`
+
+// machineSecretDeleteConfirmSource is the secrets-list Delete's confirmation on
+// a machine page: the same org-wide typed-name delete the secrets page opens,
+// but rendered into that page's own panel and carrying view/id so a confirmed
+// delete returns to the machine whose list changed.
+const machineSecretDeleteConfirmSource = `{{define "machinesecretdeleteconfirm"}}
+<div class="panel">
+  <p>Delete <code>{{.Name}}</code> from org <code>{{.Org}}</code>?</p>
+  <p class="muted">The registry row goes away and every reachable machine of
+  this org is told to drop it; one that is offline keeps its value until it
+  reconnects or the box is cleaned.</p>
+  <form method="post" action="/ui/secrets/delete" hx-post="/ui/secrets/delete" hx-target="#machine-main" hx-swap="outerHTML">
+    <input type="hidden" name="org" value="{{.Org}}">
+    <input type="hidden" name="name" value="{{.Name}}">
+    <input type="hidden" name="view" value="machine">
+    <input type="hidden" name="id" value="{{.ID}}">
+    <input type="hidden" name="confirm" value="1">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label>Type <code>{{.Name}}</code> to confirm
+      <input type="text" name="confirm_name" autocomplete="off" autofocus></label>
+    <p class="row-actions">
+      <button class="btn-primary" type="submit">Delete secret</button>
+      <button type="button" hx-get="/ui/confirm/clear" hx-target="#machine-secret-confirm"
+              hx-swap="innerHTML" hx-params="none">Cancel</button>
+    </p>
+  </form>
+</div>
+{{end}}`
+
+// machineSecretDeleteConfirmPageSource is the same confirmation as a page, for
+// a form post with scripting off. It carries view/id, so the confirming POST
+// returns to the machine page instead of the secrets page.
+const machineSecretDeleteConfirmPageSource = `{{define "machinesecretdeleteconfirmpage"}}
+<div class="panel">
+  <p>Delete <code>{{.Name}}</code> from org <code>{{.Org}}</code>?</p>
+  <p class="muted">The registry row goes away and every reachable machine of
+  this org is told to drop it; one that is offline keeps its value until it
+  reconnects or the box is cleaned.</p>
+  <form method="post" action="/ui/secrets/delete">
+    <input type="hidden" name="org" value="{{.Org}}">
+    <input type="hidden" name="name" value="{{.Name}}">
+    <input type="hidden" name="view" value="machine">
+    <input type="hidden" name="id" value="{{.ID}}">
+    <input type="hidden" name="confirm" value="1">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label>Type <code>{{.Name}}</code> to confirm
+      <input type="text" name="confirm_name" autocomplete="off" autofocus></label>
+    <p class="row-actions">
+      <button class="btn-primary" type="submit">Delete secret</button>
+      <a class="btn" href="/ui/machine/{{.ID}}">Cancel</a>
+    </p>
+  </form>
+</div>
+{{end}}`
+
 // loginFailedSource is shown when sign-in could not complete. The reason is a
 // fixed string from the server, never the identity provider's error text.
 //
@@ -802,6 +1012,8 @@ var uiTmpl = template.Must(template.New("ui").Parse(
 		approvalsSource + approvalsActionSource +
 		orgsSource + orgsActionSource + orgE2ESource + orgE2EActionSource +
 		memberSource + secretsSource + secretsActionSource + secretDeleteConfirmSource + secretDeleteConfirmPageSource +
+		machineSource + machineActionSource + machineDeleteConfirmSource +
+		machineSecretDeleteConfirmSource + machineSecretDeleteConfirmPageSource +
 		loginFailedSource + uiErrorSource + uiErrorPageSource + noticeOOBSource))
 
 // renderPage executes a content template and wraps it in the shared shell.

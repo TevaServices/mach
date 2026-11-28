@@ -123,7 +123,7 @@ func (s *Server) orgMembership(org string, sess uiSession) (memberData, error) {
 	data.E2EPinned = strings.TrimSpace(os.Getenv(e2eEnv)) != ""
 	for _, m := range machines {
 		data.Machines = append(data.Machines, fleetRow{
-			Name: m.Name, Hostname: m.Hostname, OS: m.OS, Arch: m.Arch,
+			ID: m.ID, Name: m.Name, Hostname: m.Hostname, OS: m.OS, Arch: m.Arch,
 			AgentVer:  m.AgentVer,
 			AgentSkew: m.AgentVer != "" && m.AgentVer != version.Version,
 			Online:    online[m.Name],

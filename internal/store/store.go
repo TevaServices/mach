@@ -533,6 +533,14 @@ func (s *Store) MachineByName(name string) (*Machine, error) {
 	return scanMachine(s.queryRow(`SELECT `+machineCols+` FROM machines WHERE name = ?`, name))
 }
 
+// MachineByID looks a machine up by its immutable row id — the identifier the
+// UI's /ui/machine/{id} page uses. The id survives a revoke/re-enroll takeover
+// of the same row and a re-imaged box gets a new one, which is exactly the
+// lifetime a link should have.
+func (s *Store) MachineByID(id int64) (*Machine, error) {
+	return scanMachine(s.queryRow(`SELECT `+machineCols+` FROM machines WHERE id = ?`, id))
+}
+
 func (s *Store) MachineByPubKey(pubkey string) (*Machine, error) {
 	return scanMachine(s.queryRow(`SELECT `+machineCols+` FROM machines WHERE pubkey = ?`, pubkey))
 }
@@ -727,6 +735,14 @@ func (s *Store) DeleteMachine(name string) error {
 	}
 	tx := &storeTx{tx: sqltx, s: s}
 	defer sqltx.Rollback()
+	// Placements name a machine by id. Deleting the row without them would
+	// leave the secrets page pointing at a machine the fleet no longer has;
+	// and because the name is freed for a different enrollment, an orphan row
+	// keyed by that id is not something a later machine can inherit — it is
+	// simply garbage. Clear it with the row it describes.
+	if _, err := tx.exec(`DELETE FROM secret_machines WHERE machine_id=(SELECT id FROM machines WHERE name=?)`, name); err != nil {
+		return err
+	}
 	if _, err := tx.exec(`DELETE FROM machines WHERE name=?`, name); err != nil {
 		return err
 	}

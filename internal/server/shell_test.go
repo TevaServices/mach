@@ -10,6 +10,7 @@ package server
 // behavioural test could catch, which is why it has a structural test of its own.
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -46,8 +47,12 @@ func TestUIPagesHaveExactlyOneH1(t *testing.T) {
 	if err := st.CreateMachine("acme-web", "pub", "host", "linux", "amd64", "v", "", false, "acme"); err != nil {
 		t.Fatalf("seed machine: %v", err)
 	}
+	m, err := st.MachineByName("acme-web")
+	if err != nil || m == nil {
+		t.Fatalf("machine: %v %+v", err, m)
+	}
 
-	for _, path := range []string{"/ui", "/ui/secrets", "/ui/orgs", "/ui/orgs/acme"} {
+	for _, path := range []string{"/ui", "/ui/secrets", "/ui/orgs", "/ui/orgs/acme", fmt.Sprintf("/ui/machine/%d", m.ID)} {
 		body := uiGetPage(t, h, session, path)
 		if n := strings.Count(body, "<h1>"); n != 1 {
 			t.Errorf("%s has %d h1 elements, want exactly 1", path, n)

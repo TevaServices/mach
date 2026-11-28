@@ -137,17 +137,29 @@ func (s *Server) handleSecretsAnnounce(machine string, env protocol.Envelope, co
 			Payload: mustJSON(protocol.SecretsAnnounceAck{Count: 0})})
 		return
 	}
-	recorded := 0
+	valid := make([]string, 0, len(ann.Names))
 	for _, n := range ann.Names {
 		if err := protocol.ValidSecretName(n); err != nil {
 			s.logf("agent %q announced an invalid secret name: %v", machine, err)
 			continue
 		}
+		valid = append(valid, n)
+	}
+	recorded := 0
+	for _, n := range valid {
 		if err := s.st.UpsertSecret(m.Org, n, "agent"); err != nil {
 			s.logf("agent %q: secrets registry write failed: %v", machine, err)
 			continue
 		}
 		recorded++
+	}
+	// The announce is the machine's COMPLETE list, so it also reconciles the
+	// placement rows: a name removed on the box disappears from the machine
+	// page here instead of lingering until someone deletes it from the org.
+	// Only this machine's associations are touched — another machine may hold
+	// the same name — and the org registry is left alone for the same reason.
+	if err := s.st.SyncMachineSecrets(m.Org, m.ID, valid); err != nil {
+		s.logf("agent %q: secret placements could not be updated: %v", machine, err)
 	}
 	_ = conn.WriteEnvelope(protocol.Envelope{Type: "secrets_announce_ack",
 		Payload: mustJSON(protocol.SecretsAnnounceAck{Count: recorded})})
@@ -301,6 +313,12 @@ func (s *Server) relaySealedSecretPush(m *store.Machine, name, sealed, source st
 		// logged loudly rather than turned into a false "refused" — the push
 		// happened.
 		s.logf("secrets: registry write failed after push to %q: %v", m.Name, err)
+	}
+	if err := s.st.UpsertSecretMachine(m.Org, name, m.ID); err != nil {
+		// Same shape as the registry failure: the placement is what the
+		// machine page shows, and losing it does not undo a push that the
+		// machine's next announce will record again.
+		s.logf("secrets: placement write failed after push to %q: %v", m.Name, err)
 	}
 	s.auditRow(m.Org, m.Name, secretPushLabel(name), source,
 		sqlNullInt(0), "", "secret pushed (value sealed; the control plane cannot read it)")
@@ -555,11 +573,16 @@ func (s *Server) handleSecretsList(w http.ResponseWriter, r *http.Request, keyNa
 		return
 	}
 	// The machine's own answer is the freshest evidence; refresh what the
-	// registry already knows. Missing rows are NOT invented here: only a
-	// push (or the machine's own announce) creates one, so the registry's
-	// created_by stays honest about who provisioned what.
+	// registry already knows, and make its placement set exactly this list —
+	// a live relay is the same complete snapshot an announce is, so a local
+	// removal is reflected here too. Missing registry rows are NOT invented:
+	// only a push (or the machine's own announce) creates one, so the
+	// registry's created_by stays honest about who provisioned what.
 	for _, n := range res.Names {
 		_ = s.st.TouchSecret(m.Org, n)
+	}
+	if err := s.st.SyncMachineSecrets(m.Org, m.ID, res.Names); err != nil {
+		s.logf("secrets: placement refresh failed for %q: %v", machine, err)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"machine": machine, "org": m.Org, "names": res.Names})
 }

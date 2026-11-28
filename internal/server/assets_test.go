@@ -257,6 +257,8 @@ func TestUIRejectsInlineStyles(t *testing.T) {
 		{"shell", shellSource}, {"fleet", fleetSource}, {"fleettable", fleetInnerSource},
 		{"orgs", orgsSource}, {"orge2e", orgE2ESource}, {"orgmember", memberSource},
 		{"secrets", secretsSource}, {"secretdelete", secretDeleteConfirmSource}, {"secretdeletepage", secretDeleteConfirmPageSource},
+		{"machine", machineSource}, {"machinedeleteconfirm", machineDeleteConfirmSource},
+		{"machinesecretdeleteconfirm", machineSecretDeleteConfirmSource}, {"machinesecretdeleteconfirmpage", machineSecretDeleteConfirmPageSource},
 		{"enroll", enrollSource}, {"enrollpick", enrollPickSource},
 		{"pair", pairPageHead + pairPageCSS + pairPageBody},
 	} {
