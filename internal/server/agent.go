@@ -380,7 +380,15 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 
 	ac := &broker.AgentConn{Name: machine.Name, Org: machine.Org, Conn: conn, LastSeen: time.Now(), Hostname: hr.Hostname, OS: hr.OS, Arch: hr.Arch, AgentVer: hr.AgentVer}
 	s.br.Add(ac)
-	defer s.br.Remove(ac)
+	defer func() {
+		// Order matters: stop new dispatches first, then tell the ones already
+		// waiting that their answer can no longer arrive. The agent cancels its
+		// own in-flight work on the same event (internal/agent/execcancel.go),
+		// but this side cannot see that, so the waiting callers are told the
+		// fate is unknown rather than kept until the command's timeout.
+		s.br.Remove(ac)
+		s.failPendingFor(ac.Name, "agent disconnected before the command reported a result")
+	}()
 
 	_ = s.st.UpdateMachineMeta(machine.ID, hr.Hostname, hr.OS, hr.Arch, hr.AgentVer)
 
@@ -660,6 +668,32 @@ func (s *Server) completeExec(env protocol.Envelope, fromMachine string) {
 	if ok {
 		select {
 		case pe.ch <- execReply{Result: res, Sealed: sealed, SealedExit: sealedExit}:
+		default:
+		}
+	}
+}
+
+// failPendingFor wakes every one-shot exec waiting on a machine whose agent
+// connection just ended. The reply was tied to that connection, so it can never
+// arrive: without this the caller waits out the command's full timeout (up to
+// execJobTimeoutMax for a fire-and-poll job) for an answer that is already
+// impossible. The agent cancels its own work on the same event, but the control
+// plane cannot observe that, so the answer says the fate is unknown rather than
+// claiming the command was stopped.
+func (s *Server) failPendingFor(machine, reason string) {
+	s.pendMu.Lock()
+	var failed []*pendingExec
+	for id, pe := range s.pending {
+		if pe.machine != machine {
+			continue
+		}
+		delete(s.pending, id)
+		failed = append(failed, pe)
+	}
+	s.pendMu.Unlock()
+	for _, pe := range failed {
+		select {
+		case pe.ch <- execReply{Failure: reason}:
 		default:
 		}
 	}

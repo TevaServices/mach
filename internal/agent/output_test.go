@@ -43,7 +43,7 @@ func TestCommandOutputKeepsItsBytesAndItsTruncationMarker(t *testing.T) {
 		Argv: sh, Timeout: timeout,
 	})
 	go handleExec(conn, protocol.Envelope{Type: "exec", ReqID: "bytes-1", Payload: payload},
-		make(chan struct{}, 1), nil)
+		make(chan struct{}, 1), nil, nil)
 
 	env := readEnvelope(t, peer)
 	if env.Type != "exec_result" {

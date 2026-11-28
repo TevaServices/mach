@@ -330,6 +330,12 @@ func dialAndServe(cfg *Config, id *Identity, e2eKey *E2EKeyPair, ctl *sessionCtl
 	// Concurrency cap on command execution: a buggy or hijacked control
 	// plane must not be able to spawn unbounded processes on this machine.
 	execSem := make(chan struct{}, maxConcurrentExec)
+	// The one-shot commands this connection is running, so a cancel frame can
+	// stop one and a dropped connection stops them all — their results have
+	// nowhere to go, and this machine should not keep working for a caller that
+	// can no longer hear it.
+	execReg := newExecRegistry()
+	defer execReg.cancelAll("control plane connection closed")
 
 	// Command loop.
 	for {
@@ -352,7 +358,16 @@ func dialAndServe(cfg *Config, id *Identity, e2eKey *E2EKeyPair, ctl *sessionCtl
 		}
 		switch env.Type {
 		case "exec":
-			go handleExecFrame(conn, env, execSem, e2eKey, ctl)
+			go handleExecFrame(conn, env, execSem, execReg, e2eKey, ctl)
+		case "exec_cancel":
+			// A caller asking one command to stop. The ReqID is the routing key;
+			// an unknown id means the command already finished, which is the
+			// state cancellation wanted. Off the frame loop is unnecessary:
+			// this only signals a process group.
+			var cancel protocol.ExecCancel
+			_ = json.Unmarshal(env.Payload, &cancel)
+			ctl.announce("exec cancel: %q", cancel.Reason)
+			execReg.cancel(env.ReqID, cancel.Reason)
 		case "exec_stream":
 			go handleStream(conn, env, execSem, ctl)
 		case "stream_stdin", "stream_kill":
@@ -396,8 +411,9 @@ func dialAndServe(cfg *Config, id *Identity, e2eKey *E2EKeyPair, ctl *sessionCtl
 const maxConcurrentExec = 8
 
 // runCommandResult executes the ExecCommand JSON payload and returns the
-// result without replying (callers reply or seal as appropriate).
-func runCommandResult(cmdPayload []byte, sem chan struct{}) protocol.ExecResult {
+// result without replying (callers reply or seal as appropriate). ctrl is the
+// command's cancellation handle; nil is safe and means "cannot be cancelled".
+func runCommandResult(cmdPayload []byte, sem chan struct{}, ctrl *execCancel) protocol.ExecResult {
 	var cmd protocol.ExecCommand
 	if err := json.Unmarshal(cmdPayload, &cmd); err != nil {
 		return protocol.ExecResult{Error: "bad exec payload"}
@@ -407,6 +423,12 @@ func runCommandResult(cmdPayload []byte, sem chan struct{}) protocol.ExecResult 
 		defer func() { <-sem }()
 	case <-time.After(10 * time.Second):
 		return protocol.ExecResult{Error: "too many concurrent commands on this machine", ExitCode: 126}
+	}
+	// A cancel can land while this command waits for a slot. Honour it before
+	// any policy work or process creation: a command whose caller has already
+	// given up should not run at all.
+	if cancelled, reason := ctrl.state(); cancelled {
+		return cancelledResult(reason)
 	}
 	if reason := checkCommand(cmd); reason != "" {
 		return protocol.ExecResult{Error: reason, ExitCode: 126}
@@ -471,7 +493,25 @@ func runCommandResult(cmdPayload []byte, sem chan struct{}) protocol.ExecResult 
 	// into every command the control plane runs; injected secret values are
 	// appended after, and win over anything already in the environment.
 	c.Env = appendEnvValues(filteredEnv(), envPairs)
-	runErr := c.Run()
+	// Start, then arm the stopper — not the other way round. exec.Cmd is not safe
+	// for concurrent access, and a kill closure that reads c.Process before Start
+	// has set it is a data race: it can miss a process that started between the
+	// check and the signal, or race Start's write. A cancel that lands after the
+	// start but before install is re-reported by install and stopped here.
+	if cancelled, reason := ctrl.state(); cancelled {
+		return cancelledResult(reason)
+	}
+	if err := c.Start(); err != nil {
+		return protocol.ExecResult{Error: scrub.ScrubText(err.Error()), ExitCode: 127}
+	}
+	if cancelled, _ := ctrl.install(func() {
+		killProcessTree(c)
+		cancel()
+	}); cancelled {
+		killProcessTree(c)
+		cancel()
+	}
+	runErr := c.Wait()
 
 	// Scrub BEFORE SetOutput, on the raw bytes: SetOutput encodes, and the
 	// base64 exact-bytes forms must carry the scrubbed bytes too, not hide
@@ -481,19 +521,31 @@ func runCommandResult(cmdPayload []byte, sem chan struct{}) protocol.ExecResult 
 	switch {
 	case runErr == nil:
 		res.ExitCode = 0
-	case ctx.Err() != nil:
-		res.Error = fmt.Sprintf("timed out after %s", timeout)
-		res.ExitCode = -1
-		// Confinement: kill the whole process group so detached
-		// grandchildren don't outlive the command (unix).
-		killProcessTree(c)
 	default:
-		var ee *exec.ExitError
-		if errors.As(runErr, &ee) {
-			res.ExitCode = ee.ExitCode()
+		if cancelled, reason := ctrl.state(); cancelled {
+			// Deliberately cancelled rather than timed out: the two produce the
+			// same runErr (the context was cancelled), and reporting a caller's
+			// cancel as "timed out" would be a lie about who ended the command.
+			// 130 is the status a shell reports for Ctrl-C.
+			res.ExitCode = 130
+			res.Error = cancelledText(reason)
+			// The leader is gone; the group may not be (a shell that exited
+			// while a grandchild still runs). Same sweep the timeout does.
+			killProcessTree(c)
+		} else if ctx.Err() != nil {
+			res.Error = fmt.Sprintf("timed out after %s", timeout)
+			res.ExitCode = -1
+			// Confinement: kill the whole process group so detached
+			// grandchildren don't outlive the command (unix).
+			killProcessTree(c)
 		} else {
-			res.Error = runErr.Error()
-			res.ExitCode = 127
+			var ee *exec.ExitError
+			if errors.As(runErr, &ee) {
+				res.ExitCode = ee.ExitCode()
+			} else {
+				res.Error = runErr.Error()
+				res.ExitCode = 127
+			}
 		}
 	}
 	// Belt and braces: a Go error string can quote argv (not env values, but
@@ -502,9 +554,30 @@ func runCommandResult(cmdPayload []byte, sem chan struct{}) protocol.ExecResult 
 	return res
 }
 
-func handleExec(conn *protocol.WSConn, env protocol.Envelope, sem chan struct{}, ctl *sessionCtl) {
+// cancelledResult is what a command that was stopped reports. 130 is the shell's
+// Ctrl-C status, and the error says who ended it; nothing here invents a
+// command's own exit code.
+func cancelledResult(reason string) protocol.ExecResult {
+	return protocol.ExecResult{ExitCode: 130, Error: cancelledText(reason)}
+}
+
+func cancelledText(reason string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return "cancelled"
+	}
+	return reason
+}
+
+func handleExec(conn *protocol.WSConn, env protocol.Envelope, sem chan struct{}, reg *execRegistry, ctl *sessionCtl) {
+	// Registered before the command starts (and before it waits for a slot), so
+	// an "exec_cancel" frame or a dropped connection can still prevent it.
+	ctrl := &execCancel{}
+	reg.add(env.ReqID, ctrl)
+	defer reg.remove(env.ReqID)
+
 	ctl.announce("exec: %q", scrubTrace(activeSecrets(), describePayloadCommand(env.Payload)))
-	res := runCommandResult(env.Payload, sem)
+	res := runCommandResult(env.Payload, sem, ctrl)
 	// A refused-because-missing secret re-announces: the store may have
 	// changed since the last announce, and the control plane's name list
 	// should catch up before the next attempt.

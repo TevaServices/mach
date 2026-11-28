@@ -2,6 +2,7 @@
 # e2e.sh — end-to-end test of mach: control plane, enrollment (QR + API key),
 # scoped keys (exec, readonly), exec (shell + argv), streaming output, the
 # output-is-data guarantee, agent-local and server-wide command policy, audit,
+# the MCP adapter (typed exec results and fire-and-poll jobs),
 # revocation, release attestations (in-toto), the challenge-code lockout, and
 # the OIDC web UI (block / revoke / delete, org
 # management) driven against a loopback identity provider.
@@ -367,6 +368,117 @@ OUT=$(machc exec "$ORG-test-02" 'echo secret-marker-value' 2>&1)
 check "policy deny enforced, with the rule named" $?
 sleep 1
 machc exec "$MACHINE" "echo still-here" >/dev/null; check "primary agent unaffected" $?
+
+step "MCP: typed results and fire-and-poll exec"
+# The MCP endpoint is the console pipeline behind a different front door. Its
+# typed result must keep the three control facts apart — exit status, stdout and
+# stderr in their own fields — because a caller (very often a model) must not
+# have to split a mixed stream to learn that a command failed.
+MCPREQ=$(jq -n --arg m "$MACHINE" --arg c 'printf "mcp-out\n"; printf "mcp-err\n" >&2; exit 6' \
+  '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"exec",arguments:{machine:$m,command:$c}}}')
+MCPOUT=$(curl -sS -X POST "$BASE/v2/mcp" -H "Authorization: Bearer $ALLKEY" \
+  -H 'Content-Type: application/json' -d "$MCPREQ")
+[[ "$(jq -r '.result.structuredContent.exit_code' <<<"$MCPOUT")" == "6" ]]
+check "MCP exec reports the exit code as a field" $?
+[[ "$(jq -r '.result.structuredContent.stdout' <<<"$MCPOUT")" == "mcp-out" ]]
+check "MCP exec returns stdout separately" $?
+[[ "$(jq -r '.result.structuredContent.stderr' <<<"$MCPOUT")" == "mcp-err" ]]
+check "MCP exec returns stderr separately" $?
+[[ "$(jq -r '.result.isError' <<<"$MCPOUT")" == "true" ]]
+check "MCP exec marks a non-zero exit as a tool error" $?
+
+# Fire-and-poll exists because an MCP client's tool-call deadline is not a
+# command's deadline. Start, see it running, then poll to the result.
+MCPREQ=$(jq -n --arg m "$MACHINE" --arg c 'printf "job-out\n"; sleep 2; exit 5' \
+  '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"exec_start",arguments:{machine:$m,command:$c}}}')
+MCPOUT=$(curl -sS -X POST "$BASE/v2/mcp" -H "Authorization: Bearer $ALLKEY" \
+  -H 'Content-Type: application/json' -d "$MCPREQ")
+JOB=$(jq -r '.result.structuredContent.job_id // empty' <<<"$MCPOUT")
+[[ -n "$JOB" ]]; check "MCP exec_start returns a job id" $?
+[[ "$(jq -r '.result.structuredContent.status' <<<"$MCPOUT")" == "running" ]]
+check "MCP exec_start returns while the command is still running" $?
+sleep 1
+mcpstatus() {
+  local job="$1" req
+  req=$(jq -n --arg j "$job" \
+    '{jsonrpc:"2.0",id:3,method:"tools/call",params:{name:"exec_status",arguments:{job_id:$j}}}')
+  curl -sS -X POST "$BASE/v2/mcp" -H "Authorization: Bearer $ALLKEY" \
+    -H 'Content-Type: application/json' -d "$req"
+}
+MCPOUT=$(mcpstatus "$JOB")
+[[ "$(jq -r '.result.structuredContent.status' <<<"$MCPOUT")" == "running" ]]
+check "MCP exec_status reports a running job as running" $?
+for _ in $(seq 1 20); do
+  MCPOUT=$(mcpstatus "$JOB")
+  [[ "$(jq -r '.result.structuredContent.status' <<<"$MCPOUT")" == "finished" ]] && break
+  sleep 0.5
+done
+[[ "$(jq -r '.result.structuredContent.status' <<<"$MCPOUT")" == "finished" ]]
+check "MCP job reaches finished" $?
+[[ "$(jq -r '.result.structuredContent.exit_code' <<<"$MCPOUT")" == "5" ]]
+check "MCP job reports its exit code" $?
+[[ "$(jq -r '.result.structuredContent.stdout' <<<"$MCPOUT")" == "job-out" ]]
+check "MCP job returns its stdout" $?
+# Absent, expired and somebody else's job id are one answer.
+MCPREQ=$(jq -n '{jsonrpc:"2.0",id:4,method:"tools/call",params:{name:"exec_status",arguments:{job_id:"no-such-job"}}}')
+MCPOUT=$(curl -sS -X POST "$BASE/v2/mcp" -H "Authorization: Bearer $ALLKEY" \
+  -H 'Content-Type: application/json' -d "$MCPREQ")
+[[ "$(jq -r '.result.structuredContent.status' <<<"$MCPOUT")" == "unknown_job" ]]
+check "MCP refuses an unknown job id as typed data" $?
+
+# exec_cancel reaches the machine: the command's process group is stopped and
+# the job ends as killed (130, the shell's Ctrl-C status) long before its
+# timeout. A caller that cancels must not be told the machine "timed out".
+MCPREQ=$(jq -n --arg m "$MACHINE" --arg c 'sleep 60; echo should-not-finish' \
+  '{jsonrpc:"2.0",id:5,method:"tools/call",params:{name:"exec_start",arguments:{machine:$m,command:$c}}}')
+MCPOUT=$(curl -sS -X POST "$BASE/v2/mcp" -H "Authorization: Bearer $ALLKEY" \
+  -H 'Content-Type: application/json' -d "$MCPREQ")
+CANCELJOB=$(jq -r '.result.structuredContent.job_id // empty' <<<"$MCPOUT")
+[[ -n "$CANCELJOB" ]]; check "MCP starts the job that will be cancelled" $?
+sleep 1
+MCPREQ=$(jq -n --arg j "$CANCELJOB" \
+  '{jsonrpc:"2.0",id:6,method:"tools/call",params:{name:"exec_cancel",arguments:{job_id:$j}}}')
+MCPOUT=$(curl -sS -X POST "$BASE/v2/mcp" -H "Authorization: Bearer $ALLKEY" \
+  -H 'Content-Type: application/json' -d "$MCPREQ")
+[[ "$(jq -r '.result.structuredContent.status' <<<"$MCPOUT")" == "cancelling" ]]
+check "MCP exec_cancel accepts a running job" $?
+for _ in $(seq 1 20); do
+  MCPOUT=$(mcpstatus "$CANCELJOB")
+  [[ "$(jq -r '.result.structuredContent.status' <<<"$MCPOUT")" == "finished" ]] && break
+  sleep 0.5
+done
+[[ "$(jq -r '.result.structuredContent.exit_code' <<<"$MCPOUT")" == "130" ]]
+check "a cancelled job reports 130, not a timeout" $?
+
+# A dropped agent connection is not a timeout. The agent ends its own in-flight
+# work when the link goes, and the control plane fails the waiting caller at
+# once instead of leaving it polling for an answer that can never arrive. The
+# second machine is used and then put back for the rest of the run.
+MCPREQ=$(jq -n --arg m "$ORG-test-02" --arg c 'sleep 60; echo survived-disconnect' \
+  '{jsonrpc:"2.0",id:7,method:"tools/call",params:{name:"exec_start",arguments:{machine:$m,command:$c}}}')
+MCPOUT=$(curl -sS -X POST "$BASE/v2/mcp" -H "Authorization: Bearer $ALLKEY" \
+  -H 'Content-Type: application/json' -d "$MCPREQ")
+DISCJOB=$(jq -r '.result.structuredContent.job_id // empty' <<<"$MCPOUT")
+[[ -n "$DISCJOB" ]]; check "MCP starts a job on the second machine" $?
+sleep 1
+kill -TERM "$POLICY_PID" 2>/dev/null
+wait "$POLICY_PID" 2>/dev/null
+DISC_START=$(date +%s)
+for _ in $(seq 1 20); do
+  MCPOUT=$(mcpstatus "$DISCJOB")
+  [[ "$(jq -r '.result.structuredContent.status' <<<"$MCPOUT")" == "refused" ]] && break
+  sleep 0.5
+done
+[[ "$(jq -r '.result.structuredContent.status' <<<"$MCPOUT")" == "refused" ]]
+check "a dropped agent fails the job instead of leaving it to time out" $?
+[[ "$(jq -r '.result.structuredContent.error' <<<"$MCPOUT")" == *"disconnected"* ]]
+check "the refusal names the dropped connection" $?
+[[ $(( $(date +%s) - DISC_START )) -lt 5 ]]
+check "the failure arrived without waiting for the command's timeout" $?
+MACH_POLICY="deny:secret-marker" MACH_STATE_DIR="$WORKDIR/agent2" \
+  "$WORKDIR/mach" run >>"$WORKDIR/agent2.log" 2>&1 &
+POLICY_PID=$!
+sleep 2
 
 step "fleet-wide policy: blocked for every key, on every machine"
 # The control plane's own block list. It applies to exec:* keys too — no scope

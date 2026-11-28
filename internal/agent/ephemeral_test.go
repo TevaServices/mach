@@ -216,7 +216,7 @@ func TestTemporarySessionTracesTheCommandsItRuns(t *testing.T) {
 	payload, _ := json.Marshal(protocol.ExecCommand{Command: cmd, Timeout: timeout})
 	got := captureStdout(t, func() {
 		handleExec(conn, protocol.Envelope{Type: "exec", ReqID: "trace-1", Payload: payload},
-			make(chan struct{}, 1), newSessionCtl())
+			make(chan struct{}, 1), nil, newSessionCtl())
 	})
 
 	// The command still ran and still answered: tracing is a side channel, not a

@@ -172,7 +172,24 @@ func (s *Server) unknownMachineHint(keyOrg string) string {
 	return " — machines enrolled in this org: " + strings.Join(names, ", ")
 }
 
+// execTimeoutMax bounds a synchronous one-shot exec: the caller is holding an
+// HTTP connection open for it, through whatever proxy sits in front of the
+// control plane, so a longer wait would be a wait nobody is there to read.
+const execTimeoutMax = 600
+
+// execJobTimeoutMax bounds a fire-and-poll job (internal/server/mcpjobs.go).
+// It is deliberately far larger than execTimeoutMax: that path has no HTTP
+// request to keep alive, and its whole reason to exist is work that outlives
+// one. The value is a ceiling on the agent-side process, not a promise that
+// the control plane will hold the result for that long — the job registry
+// expires finished results on its own schedule.
+const execJobTimeoutMax = 24 * 60 * 60
+
 func (s *Server) handleExec(w http.ResponseWriter, r *http.Request, keyName, scopes, keyOrg string) {
+	s.execReply(w, r, keyName, scopes, keyOrg, execTimeoutMax, nil)
+}
+
+func (s *Server) execReply(w http.ResponseWriter, r *http.Request, keyName, scopes, keyOrg string, maxTimeout int, ctrl *execJobControl) {
 	var req protocol.ExecRequest
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad json"})
@@ -332,8 +349,8 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request, keyName, sco
 	if req.Timeout <= 0 {
 		req.Timeout = 30
 	}
-	if req.Timeout > 600 {
-		req.Timeout = 600
+	if req.Timeout > maxTimeout {
+		req.Timeout = maxTimeout
 	}
 
 	ac := s.br.WaitOnline(machine, 15*time.Second)
@@ -396,10 +413,33 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request, keyName, sco
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "agent connection lost"})
 		return
 	}
+	// The command exists on the agent now, so its ReqID can be cancelled. The
+	// sender is installed only after the exec frame is written: an exec_cancel
+	// for an id the agent has not seen would be ignored, and the command would
+	// run to completion while the caller believed it was stopping.
+	if ctrl != nil {
+		if err := ctrl.attach(func(reason string) error {
+			return ac.Conn.WriteEnvelope(protocol.Envelope{
+				Type: "exec_cancel", ReqID: reqID,
+				Payload: mustJSON(protocol.ExecCancel{Reason: reason}),
+			})
+		}); err != nil {
+			log.Printf("server: exec %s: could not deliver the cancel: %v", reqID, err)
+		}
+	}
 
 	grace := time.Duration(req.Timeout)*time.Second + 10*time.Second
 	select {
 	case reply := <-pe.ch:
+		if reply.Failure != "" {
+			// The wait ended without an answer: the agent's connection went
+			// away, so the result can no longer arrive. Record that the
+			// command's fate is unknown now rather than at the timeout.
+			res := protocol.ExecResult{Error: reply.Failure, ExitCode: -1}
+			s.auditExec(pe, -1, "", res.Error)
+			writeJSON(w, http.StatusServiceUnavailable, res)
+			return
+		}
 		if reply.Sealed != "" {
 			// E2E: audit metadata only (never plaintext). The exit status is the
 			// one fact the control plane is documented to learn about a sealed
@@ -418,6 +458,14 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request, keyName, sco
 		}
 		s.auditExec(pe, reply.Result.ExitCode, reply.Result.Stdout, reply.Result.Stderr)
 		writeJSON(w, http.StatusOK, reply.Result)
+	case <-s.cleanupStop:
+		// The server is closing. The command was already dispatched, so it may
+		// still be running on the machine; what is gone is the waiter. Record
+		// the unknown fate rather than leaving no row (invariant 16), and stop
+		// waiting so Close — which waits for background jobs — can return.
+		res := protocol.ExecResult{Error: "server shutting down before the agent replied"}
+		s.auditExec(pe, -1, "", res.Error)
+		writeJSON(w, http.StatusServiceUnavailable, res)
 	case <-time.After(grace):
 		res := protocol.ExecResult{Error: "timed out waiting for agent result"}
 		s.auditExec(pe, -1, "", res.Error)
@@ -530,6 +578,12 @@ type execReply struct {
 	// sealed result. nil when it reported none (an agent older than the field),
 	// which is audited as "no status" rather than as 0.
 	SealedExit *int
+	// Failure is set when the wait ended without an agent answer — today, the
+	// agent's connection closing while the command was in flight. It is a
+	// distinct field rather than an ExecResult with an Error so the sealed path
+	// is told too: a sealed console must not see a plaintext reply and read it
+	// as the command's output.
+	Failure string
 }
 
 // execReplyWire is the HTTP response in E2E mode. ExitCode is omitted when the

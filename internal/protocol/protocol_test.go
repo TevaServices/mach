@@ -320,6 +320,45 @@ func TestDeletedFrameWireFormat(t *testing.T) {
 	}
 }
 
+// The cancel frame is an envelope plus a payload, and the ReqID is the whole
+// routing key: an agent that received the exec frame finds the same id here.
+// Pin both halves, because a field renamed on one side would leave a cancel
+// that silently stops nothing.
+func TestExecCancelWireFormat(t *testing.T) {
+	payload, err := json.Marshal(ExecCancel{Reason: "cancelled by caller"})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	raw, err := json.Marshal(Envelope{Type: "exec_cancel", ReqID: "req-7", Payload: payload})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var env Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	if env.Type != "exec_cancel" || env.ReqID != "req-7" || len(env.Payload) == 0 {
+		t.Fatalf("cancel frame did not round-trip: %+v (%s)", env, raw)
+	}
+	var cancel ExecCancel
+	if err := json.Unmarshal(env.Payload, &cancel); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if cancel.Reason != "cancelled by caller" {
+		t.Fatalf("reason = %q, want the control plane's sentence", cancel.Reason)
+	}
+	// The reason is optional: the envelope's ReqID is what does the work, and an
+	// older writer that sends no payload must still cancel the right command.
+	raw, _ = json.Marshal(Envelope{Type: "exec_cancel", ReqID: "req-8"})
+	env = Envelope{}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("unmarshal bare cancel: %v", err)
+	}
+	if env.Type != "exec_cancel" || env.ReqID != "req-8" {
+		t.Fatalf("bare cancel frame did not round-trip: %+v", env)
+	}
+}
+
 // MachineInfo rides the fleet listing, which the console CLI and the web UI both
 // read. "blocked" is additive, so an older client simply does not see it — but a
 // blocked machine must still be *listed*, which is why this is a field on the

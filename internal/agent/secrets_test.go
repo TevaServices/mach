@@ -276,7 +276,7 @@ func TestRunCommandResultInjectsAndScrubs(t *testing.T) {
 	sem := make(chan struct{}, maxConcurrentExec)
 
 	payload, _ := json.Marshal(protocol.ExecCommand{Command: "echo $DB_PASSWORD", InjectEnv: []string{"DB_PASSWORD"}})
-	res := runCommandResult(payload, sem)
+	res := runCommandResult(payload, sem, nil)
 	if res.ExitCode != 0 {
 		t.Fatalf("exit = %d (%s)", res.ExitCode, res.Error)
 	}
@@ -299,7 +299,7 @@ func TestRunCommandResultInjectsAndScrubs(t *testing.T) {
 
 	// A missing name refuses before the command runs, exit 126.
 	payload, _ = json.Marshal(protocol.ExecCommand{Command: "echo hi", InjectEnv: []string{"MISSING_KEY"}})
-	res = runCommandResult(payload, sem)
+	res = runCommandResult(payload, sem, nil)
 	if res.ExitCode != 126 {
 		t.Errorf("missing secret exit = %d, want 126 (%s)", res.ExitCode, res.Error)
 	}
@@ -312,7 +312,7 @@ func TestRunCommandResultInjectsAndScrubs(t *testing.T) {
 
 	// A command with no injection is untouched — including the no-op scrub.
 	payload, _ = json.Marshal(protocol.ExecCommand{Command: "echo plain"})
-	res = runCommandResult(payload, sem)
+	res = runCommandResult(payload, sem, nil)
 	if res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "plain" {
 		t.Errorf("plain command changed: exit %d, stdout %q (%s)", res.ExitCode, res.Stdout, res.Error)
 	}
@@ -333,7 +333,7 @@ func TestRunCommandResultScrubsTheStoreFileItself(t *testing.T) {
 	withSecretStore(t, s)
 
 	payload, _ := json.Marshal(protocol.ExecCommand{Command: "cat " + filepath.Join(dir, "secrets.json")})
-	res := runCommandResult(payload, make(chan struct{}, maxConcurrentExec))
+	res := runCommandResult(payload, make(chan struct{}, maxConcurrentExec), nil)
 	if res.ExitCode != 0 {
 		t.Fatalf("exit = %d (%s)", res.ExitCode, res.Error)
 	}

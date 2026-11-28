@@ -368,13 +368,35 @@ This is `mach`: remote CLI access to registered machines, outbound-only
     implementation — is why the wasm is a build of internal/e2e rather than
     a hand-written JS copy.
 27. **The MCP endpoint is an adapter, never a second implementation.**
-    `/v2/mcp` (Streamable HTTP, bearer keys only in this cut) runs its three
-    tools (`machines_list`, `secrets_list`, `exec`) by invoking the real
-    console-API handlers in-process through a response recorder, so every
-    check a console request meets — org boundary, scope, per-org E2E, both
-    policy layers, the approval gate, audit — is met identically, by
-    construction. Adding a check to `handleExec` must never require adding
-    it to MCP.
+    `/v2/mcp` (Streamable HTTP, bearer keys only in this cut) runs its six
+    tools (`machines_list`, `secrets_list`, `exec`, `exec_start`,
+    `exec_status`, `exec_cancel`) by invoking the real console-API handlers
+    in-process through a response recorder, so every check a console request
+    meets — org boundary, scope, per-org E2E, both policy layers, the approval
+    gate, audit — is met identically, by construction.
+    `exec_start`/`exec_status`/`exec_cancel` are `exec` in a goroutine plus an
+    in-memory result registry (`internal/server/mcpjobs.go`): the job carries
+    the pipeline's own answer, never a re-rendering of it, and adds no
+    authorization. Adding a check to `handleExec` must never require adding it
+    to MCP. Exec results are typed (`structuredContent`: `exit_code`,
+    `stdout`, `stderr`, plus the exact-bytes forms when a stream is not valid
+    UTF-8) rather than only text, so a caller never parses output for a
+    control fact.
+
+    **Cancellation is two halves and both are load-bearing.** `exec_cancel`
+    sends `protocol.ExecCancel`, routed by the exec's own ReqID, and the agent
+    stops that command's process group and reports 130 (Ctrl-C), not a
+    timeout. The sender is installed only *after* the exec frame is written: a
+    cancel for an id the agent has not seen would be ignored, and the caller
+    would believe a command was stopping while it ran to completion. When an
+    agent's connection ends — drop, control-plane restart, revocation — the
+    agent cancels every one-shot command on it (`internal/agent/execcancel.go`;
+    their output has nowhere to go), and the control plane fails the waiting
+    callers at that same event (`failPendingFor`) instead of holding them to
+    the command's timeout. The caller is told the fate is unknown, because the
+    control plane cannot observe the machine's kill. Cancellation is
+    best-effort: an agent older than the frame ignores it, so the timeout
+    remains the bound.
 
 ## Environment variables (control plane)
 
@@ -540,7 +562,16 @@ to run it, and for why the driver difference matters.
   the deleted name refusing afterwards, and the E2E-off org refusing every
   push — from the console API and the browser surface alike — while the
   names-only delete keeps working.
-  Green = 240 checks.
+  It also drives the MCP adapter over HTTP: a typed exec result (exit code,
+  stdout and stderr in separate fields, and a non-zero exit flagged as a tool
+  error) and a fire-and-poll job that reads as running in exec_start and
+  exec_status and then reaches finished with the command's exit code and
+  output, plus an unknown job id refused as typed data. It cancels a running
+  job through exec_cancel and watches it end as 130 (Ctrl-C), not a timeout,
+  then kills the second machine's agent mid-job and checks that the caller is
+  told the connection dropped within seconds instead of waiting out the
+  command.
+  Green = 258 checks.
 - **The service-registration properties live in the shipped packaging
   artifacts** (`cmd/mach/packaging_test.go`), not in agent code: since the
   packages took over service registration (#44 removed `mach install`), the
