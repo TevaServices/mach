@@ -37,6 +37,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -616,6 +617,26 @@ func (s *Server) uiApprovalDecision(w http.ResponseWriter, r *http.Request, sess
 // refreshOrRedirect otherwise: htmx gets the fragment with the notice OOB,
 // no-JS gets the redirect.
 func (s *Server) approvalRefresh(w http.ResponseWriter, r *http.Request, sess uiSession, noticeCode string) {
+	if r.PostFormValue("view") == "history" {
+		status, limit, ok := approvalHistoryParams(r)
+		if !ok {
+			status, limit = "all", 50
+		}
+		if r.Header.Get("HX-Request") != "" {
+			rows, err := s.approvalRowsFor(sess, status, limit)
+			if err != nil {
+				s.uiFail(w, r, http.StatusInternalServerError, "The database could not be read. Nothing was changed.")
+				return
+			}
+			s.renderFragment(w, sess, uiTmpl, "approvalshistoryaction", approvalsHistoryData{
+				Approvals: rows, CSRF: sess.CSRF, Notice: uiNoticeText(noticeCode),
+				Status: status, Limit: limit, StatusTabs: approvalStatusTabs, Super: sess.isSuper(),
+			})
+			return
+		}
+		http.Redirect(w, r, "/ui/approvals/history?status="+status+"&limit="+strconv.Itoa(limit)+"&n="+noticeCode, http.StatusSeeOther)
+		return
+	}
 	if r.Header.Get("HX-Request") != "" {
 		rows, err := s.pendingApprovalRowsFor(sess)
 		if err != nil {
@@ -640,23 +661,97 @@ func (s *Server) uiApprovalFailure(w http.ResponseWriter, r *http.Request, err e
 	s.uiFail(w, r, http.StatusInternalServerError, "The database could not be read. Nothing was changed.")
 }
 
-// pendingApprovalRows loads the pending queue for the fleet page's approvals
+// pendingApprovalRowsFor loads the pending queue for the fleet page's approvals
 // panel, scoped to what the session may decide: a superadmin sees every
 // org's queue, everyone else sees their own orgs'. Bounded the same way the
 // API listing is: a page is not a place to render an unbounded table.
 func (s *Server) pendingApprovalRowsFor(sess uiSession) ([]store.CommandApproval, error) {
+	return s.approvalRowsFor(sess, "pending", 50)
+}
+
+// approvalRowsFor is the console API's listing rule applied to a session: an
+// explicit status filter (empty or "all" means every row) and a limit bounded
+// to the API's 200-row maximum. Multi-org sessions get their orgs' rows merged
+// newest-first; a superadmin sees every org.
+func (s *Server) approvalRowsFor(sess uiSession, status string, limit int) ([]store.CommandApproval, error) {
+	if status == "" {
+		status = "pending"
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
 	if sess.isSuper() {
-		return s.st.ListCommandApprovals("", "pending", 50)
+		return s.st.ListCommandApprovals("", status, limit)
 	}
 	rows := make([]store.CommandApproval, 0, 8)
 	for _, org := range sess.memberOrgs() {
-		orgRows, err := s.st.ListCommandApprovals(org, "pending", 50)
+		orgRows, err := s.st.ListCommandApprovals(org, status, limit)
 		if err != nil {
 			return nil, err
 		}
 		rows = append(rows, orgRows...)
 	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].ID > rows[j].ID })
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
 	return rows, nil
+}
+
+// handleUIApprovalsHistory renders the full approvals queue with the API's
+// status filter (pending / approved / denied / spent / all) and limit bound.
+// The fleet page's panel stays the fast pending-only view; this page is the
+// complete record an operator can audit and, for pending rows, decide.
+func (s *Server) handleUIApprovalsHistory(w http.ResponseWriter, r *http.Request, sess uiSession) {
+	status, limit, ok := approvalHistoryParams(r)
+	if !ok {
+		s.uiFail(w, r, http.StatusBadRequest, "Status must be pending, approved, denied, spent or all; limit must be 1-200.")
+		return
+	}
+	rows, err := s.approvalRowsFor(sess, status, limit)
+	if err != nil {
+		s.uiFail(w, r, http.StatusInternalServerError, "The database could not be read. Nothing was changed.")
+		return
+	}
+	data := approvalsHistoryData{
+		Approvals: rows, CSRF: sess.CSRF, Notice: uiNoticeText(r.URL.Query().Get("n")),
+		Status: status, Limit: limit, StatusTabs: approvalStatusTabs, Super: sess.isSuper(),
+	}
+	s.renderPage(w, http.StatusOK, sess, data.Notice, "Approvals", uiTmpl, "approvalshistory", data)
+}
+
+// approvalHistoryParams validates the page's query/form parameters. Unknown
+// statuses are refused rather than silently treated as "all", matching the
+// admin API's 400 for the same input.
+func approvalHistoryParams(r *http.Request) (status string, limit int, ok bool) {
+	status = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	if status == "" && r.Method == http.MethodPost {
+		status = strings.ToLower(strings.TrimSpace(r.PostFormValue("status")))
+	}
+	if status == "" {
+		status = "all"
+	}
+	switch status {
+	case "pending", "approved", "denied", "spent", "all":
+	default:
+		return "", 0, false
+	}
+	limit = 50
+	raw := strings.TrimSpace(r.URL.Query().Get("limit"))
+	if raw == "" && r.Method == http.MethodPost {
+		raw = strings.TrimSpace(r.PostFormValue("limit"))
+	}
+	if raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 || n > 200 {
+			return "", 0, false
+		}
+		limit = n
+	}
+	return status, limit, true
 }
 
 // approvalsData is the panel's view model: the pending queue, the per-session
@@ -666,6 +761,29 @@ type approvalsData struct {
 	Approvals []store.CommandApproval
 	CSRF      string
 	Notice    string
+}
+
+type approvalStatusTab struct {
+	Key   string
+	Label string
+}
+
+var approvalStatusTabs = []approvalStatusTab{
+	{"pending", "Pending"},
+	{"approved", "Approved"},
+	{"denied", "Denied"},
+	{"spent", "Spent"},
+	{"all", "All"},
+}
+
+type approvalsHistoryData struct {
+	Approvals  []store.CommandApproval
+	CSRF       string
+	Notice     string
+	Status     string
+	Limit      int
+	StatusTabs []approvalStatusTab
+	Super      bool
 }
 
 var _ = sql.NullInt64{} // keep database/sql linked for the audit helpers' types

@@ -66,8 +66,10 @@ const pairPageHead = `<!doctype html>
 // component vocabulary. It is unlayered, and therefore outranks every rule in
 // ui.css whatever their specificity — see the layer note at the top of that file.
 const pairPageCSS = `
-.pair { max-width: 30rem; margin-inline: auto; padding-top: 1.5rem; }
-.pair h1 { font-size: 1.35rem; margin-top: 0; }
+.pair { max-width: 30rem; margin-inline: auto; padding: 1.5rem 1rem 2rem; }
+.pair .pair-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; margin-bottom: .75rem; }
+.pair .pair-top h1 { font-size: 1.35rem; margin: 0; }
+.pair .pair-help-link { font-size: .85rem; font-weight: 600; white-space: nowrap; padding-top: .15rem; }
 .pair .field { display: block; margin: 1.1rem 0; }
 /* The agent-facts table uses row headers, which is the right semantics for a
    label/value pair — but the shared sheet styles every th as an uppercase column
@@ -78,12 +80,16 @@ const pairPageCSS = `
 .pair .code { letter-spacing: .18em; text-transform: uppercase; font-size: 1.25rem; }
 .pair .actions { display: flex; gap: .6rem; margin: 1.5rem 0 0; }
 .pair .actions .btn-primary { flex: 1; }
+.pair .panel p:last-child { margin-bottom: 0; }
 `
 
 const pairPageBody = `</style>
 </head><body>
 <main class="pair">
-<h1>mach — approve machine</h1>
+<div class="pair-top">
+  <h1>mach — approve machine</h1>
+  <a class="pair-help-link" href="#pair-help">Help</a>
+</div>
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
 {{if .AuthMsg}}
 <div class="panel">
@@ -91,44 +97,48 @@ const pairPageBody = `</style>
 </div>
 {{else if .Done}}
 <div class="panel">
-<p>✅ Machine approved and named <b>{{.Name}}</b>.</p>
-<p class="muted">The agent on that machine will finish enrollment within a few seconds.</p>
+<p>✅ Machine approved as <b>{{.Name}}</b>.</p>
+<p class="muted">The agent finishes enrollment in a few seconds.</p>
 </div>
 {{else if .Terminal}}
 <p>Pairing state: <b>{{.State}}</b></p>
 {{else}}
-<p><b>New agent requesting enrollment</b>. The details below are what that
-machine reported about itself — verify out-of-band that a new machine is
-actually being set up.</p>
 <table>
-<tr><th scope="row" class="muted">reports hostname</th><td>{{.Hostname}}</td></tr>
-<tr><th scope="row" class="muted">reports platform</th><td>{{.OS}}/{{.Arch}} — agent {{.AgentVer}}</td></tr>
+<tr><th scope="row" class="muted">hostname</th><td>{{.Hostname}}</td></tr>
+<tr><th scope="row" class="muted">platform</th><td>{{.OS}}/{{.Arch}}{{if .AgentVer}} — agent {{.AgentVer}}{{end}}</td></tr>
 </table>
 <form method="POST" action="/pair/{{.Token}}">
-<p class="muted">Type the <b>challenge code shown on the agent's console</b> — the
-12 characters printed on the machine being enrolled. It is deliberately not in
-this page and not in the QR code. The dashes are optional.</p>
-<label class="field"><span>Challenge code</span>
+<label class="field"><span>Challenge code <span class="tip" data-tip="12 characters shown on the agent's console — not in this page or the QR code. Dashes are optional." tabindex="0">?</span></span>
 <input class="code" type="text" name="code" autocomplete="off" autocapitalize="characters"
  spellcheck="false" required minlength="12" maxlength="19" autofocus
  placeholder="XXXX-XXXX-XXXX"></label>
-<label class="field"><span>Org — the prefix this machine's name carries</span>
+<label class="field"><span>Org <span class="tip" data-tip="The prefix this machine's name carries." tabindex="0">?</span></span>
 <select name="org" required>
 {{range .Orgs}}<option value="{{.}}"{{if eq . $.Org}} selected{{end}}>{{.}}</option>{{end}}
 </select></label>
-<label class="field"><span>Machine name — the full name will be <code>&lt;org&gt;-&lt;machine&gt;</code></span>
+<label class="field"><span>Machine name <span class="tip" data-tip="The full name will be &lt;org&gt;-&lt;machine&gt;." tabindex="0">?</span></span>
 <input type="text" name="name" required value="{{.NamePart}}" autocomplete="off"
  spellcheck="false" maxlength="48" placeholder="web-01"></label>
-{{if .Suggested}}<p class="muted">The org and name above were suggested by the
-agent on that machine (from its hostname). Edit either one if they are wrong.</p>{{end}}
+{{if .Suggested}}<p class="muted">Pre-filled, suggested by the machine's hostname — edit if wrong.</p>{{end}}
 <p class="actions">
 <button class="btn-primary" type="submit" name="approve" value="1">Approve</button>
 <button type="submit" name="deny" value="1">Deny</button>
 </p>
 </form>
-<p class="muted">5 wrong code attempts expire this pairing. Only approve if you
-personally started enrollment on that machine.</p>
 {{end}}
+<div id="pair-help" class="css-modal" role="dialog" aria-modal="true" aria-labelledby="pair-help-title">
+  <a class="css-modal-backdrop" href="#" aria-label="Close help"></a>
+  <div class="css-modal-card">
+    <h2 id="pair-help-title">Approve a machine</h2>
+    <ul>
+      <li>Type the 12-character challenge code shown on the agent's own console. It is never in this page or the QR code; dashes are optional.</li>
+      <li>5 wrong code attempts expire this pairing.</li>
+      <li>Only approve if you personally started enrollment on that machine.</li>
+      <li>The hostname and platform above are what the machine reported about itself — verify out-of-band that it is the one you are setting up.</li>
+    </ul>
+    <div class="actions"><a class="btn" href="#">Close</a></div>
+  </div>
+</div>
 </main>
 </body></html>`
 

@@ -320,6 +320,11 @@ type fleetRow struct {
 	// throwaway row from a real one, and so a session that never got to retire
 	// itself is not mistaken for a machine that stopped working.
 	Temporary bool
+	// E2E is the effective sealed-exec posture for the machine's org, the same
+	// signal the console API puts on each machine listing row.
+	E2EEnabled bool
+	E2EMode    string
+	E2EReason  string
 }
 
 // fleetRows assembles the fleet listing for the UI, including revoked machines.
@@ -337,6 +342,9 @@ func (s *Server) fleetRows() ([]fleetRow, error) {
 			AgentSkew: m.AgentVer != "" && m.AgentVer != version.Version,
 			Online:    online[m.Name],
 			Blocked:   m.Blocked, Revoked: m.Revoked, Temporary: m.Temporary,
+			E2EEnabled: s.e2eStateForMachineRow(&m).Enabled,
+			E2EMode:    s.e2eStateForMachineRow(&m).Mode,
+			E2EReason:  s.e2eStateForMachineRow(&m).Reason,
 		})
 	}
 	return rows, nil
@@ -370,6 +378,9 @@ func (s *Server) fleetRowsFor(sess uiSession) ([]fleetRow, error) {
 			AgentSkew: m.AgentVer != "" && m.AgentVer != version.Version,
 			Online:    online[m.Name],
 			Blocked:   m.Blocked, Revoked: m.Revoked, Temporary: m.Temporary,
+			E2EEnabled: s.e2eStateForMachineRow(&m).Enabled,
+			E2EMode:    s.e2eStateForMachineRow(&m).Mode,
+			E2EReason:  s.e2eStateForMachineRow(&m).Reason,
 		})
 	}
 	return rows, nil

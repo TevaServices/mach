@@ -15,6 +15,7 @@ package server
 // id cannot be used to enumerate the fleet.
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 
@@ -30,20 +31,27 @@ type machineSecretRow struct {
 }
 
 type machinePageData struct {
-	ID        int64
-	Name      string
-	Org       string
-	Hostname  string
-	OS        string
-	Arch      string
-	AgentVer  string
-	CreatedAt string
-	AgentSkew bool
-	Online    bool
-	Blocked   bool
-	Revoked   bool
-	Temporary bool
-	Secrets   []machineSecretRow
+	ID               int64
+	Name             string
+	Org              string
+	Hostname         string
+	OS               string
+	Arch             string
+	AgentVer         string
+	CreatedAt        string
+	AgentSkew        bool
+	Online           bool
+	Blocked          bool
+	Revoked          bool
+	Temporary        bool
+	E2EEnabled       bool
+	E2EMode          string
+	E2EReason        string
+	CanExec          bool
+	ExecJSON         string
+	ExecAssetVersion string
+	Exec             *machineExecView
+	Secrets          []machineSecretRow
 	// CSRF is the session's token, for the plain-form fallback. The htmx path
 	// also carries it in the shell's X-CSRF-Token header; both are required by
 	// the action wrapper, and neither is optional.
@@ -53,6 +61,27 @@ type machinePageData struct {
 	Notice string
 }
 
+// machineExecInfo is what the machine page's exec.js needs to decide whether
+// and how to seal a command: the machine's public E2E key, its org and the
+// effective E2E posture. Public facts only — no secret and no key material.
+type machineExecInfo struct {
+	Machine    string `json:"machine"`
+	Org        string `json:"org"`
+	PubE2E     string `json:"pub_e2e,omitempty"`
+	E2EEnabled bool   `json:"e2e_enabled"`
+	E2EReason  string `json:"e2e_reason,omitempty"`
+}
+
+// machineExecView is the outcome (or refusal) of a one-shot command run from
+// the no-JS form fallback, rendered in the machine page.
+type machineExecView struct {
+	Ran      bool
+	ExitCode int
+	Stdout   string
+	Stderr   string
+	Error    string
+}
+
 // handleUIMachine renders /ui/machine/{id}.
 func (s *Server) handleUIMachine(w http.ResponseWriter, r *http.Request, sess uiSession) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -60,6 +89,10 @@ func (s *Server) handleUIMachine(w http.ResponseWriter, r *http.Request, sess ui
 		http.NotFound(w, r)
 		return
 	}
+	// The machine page loads the browser seal wasm for sealed one-shot exec,
+	// the same way the secrets page does for pushes; every other UI page keeps
+	// the stricter default policy.
+	w.Header().Set("Content-Security-Policy", uiCSPWasm)
 	data, err := s.machinePageDataFor(sess, id)
 	if err != nil {
 		s.uiFail(w, r, http.StatusInternalServerError, "The database could not be read. Nothing was changed.")
@@ -90,14 +123,22 @@ func (s *Server) machinePageDataFor(sess uiSession, id int64) (*machinePageData,
 	if err != nil {
 		return nil, err
 	}
+	e2e := s.e2eStateForMachineRow(m)
+	execJSON, _ := json.Marshal(machineExecInfo{
+		Machine: m.Name, Org: m.Org, PubE2E: m.PubE2E,
+		E2EEnabled: e2e.Enabled, E2EReason: e2e.Reason,
+	})
 	data := machinePageData{
 		ID: m.ID, Name: m.Name, Org: m.Org, Hostname: m.Hostname,
 		OS: m.OS, Arch: m.Arch, AgentVer: m.AgentVer, CreatedAt: m.CreatedAt,
 		AgentSkew: m.AgentVer != "" && m.AgentVer != version.Version,
 		Online:    s.agentOnline(m.Name),
 		Blocked:   m.Blocked, Revoked: m.Revoked, Temporary: m.Temporary,
-		Secrets: make([]machineSecretRow, 0, len(placements)),
-		CSRF:    sess.CSRF,
+		E2EEnabled: e2e.Enabled, E2EMode: e2e.Mode, E2EReason: e2e.Reason,
+		CanExec: sess.uiCanActOnOrg(m.Org), ExecJSON: string(execJSON),
+		ExecAssetVersion: assetVersion,
+		Secrets:          make([]machineSecretRow, 0, len(placements)),
+		CSRF:             sess.CSRF,
 	}
 	for _, p := range placements {
 		data.Secrets = append(data.Secrets, machineSecretRow{Name: p.Name, LastSeenAt: p.LastSeenAt})

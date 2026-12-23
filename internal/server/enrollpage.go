@@ -101,16 +101,24 @@ var platformRows = []platformRow{
 // stylesheet (static/ui.css) like every other page, which is also what makes this
 // page and the phone-facing pair page look like the same product.
 const enrollPickSource = `{{define "enrollpick"}}
-<div id="enroll-pick">
+<div id="enroll-pick" class="download-card">
 {{if .HasDL}}
-<p>Recommended for <b>{{.PrimaryOS}}</b>{{if .Detected}} (detected from your browser){{end}}:</p>
-<p><a class="btn-primary" href="{{.PrimaryDL}}">Download for {{.PrimaryOS}}</a>
-<code class="muted">{{.PrimaryFN}}</code></p>
-<pre id="cmds" class="panel panel-scroll">chmod +x {{.RunAs}}
+<div class="download-head">
+  <div>
+    <p class="eyebrow">Recommended download{{if .Detected}} <span class="tip" data-tip="Detected from your browser. Pick another platform below if this is not the machine you are setting up." tabindex="0">?</span>{{end}}</p>
+    <h2 class="download-title">{{.PrimaryOS}}</h2>
+  </div>
+  <span class="badge online">available</span>
+</div>
+<p class="download-actions">
+  <a class="btn-primary" href="{{.PrimaryDL}}">Download for {{.PrimaryOS}}</a>
+  <code class="muted">{{.PrimaryFN}}</code>
+</p>
+<pre id="cmds" class="panel panel-scroll cmd-block">chmod +x {{.RunAs}}
 {{.RunAs}}   <span class="muted"># then scan the QR it prints</span></pre>
-<p><button type="button" data-copy="#cmds">Copy commands</button></p>
+<p class="download-actions"><button type="button" data-copy="#cmds">Copy commands</button></p>
 {{else}}
-<p>No build is available for that platform on this control plane.</p>
+<p class="empty-state">No build is available for that platform on this control plane.</p>
 {{end}}
 </div>
 {{end}}`
@@ -120,12 +128,12 @@ const enrollPickSource = `{{define "enrollpick"}}
 const enrollSource = `{{define "enroll"}}
 {{template "enrollpick" .}}
 <h2>Choose a platform</h2>
-<p>
+<div class="platform-tabs" role="group" aria-label="Choose a platform">
 {{range .Tabs}}
 <button type="button" hx-get="/partials/enroll/{{.OSKey}}/{{.ArchKey}}"
         hx-target="#enroll-pick" hx-swap="outerHTML">{{.Label}}</button>
 {{end}}
-</p>
+</div>
 <h2>All platforms</h2>
 <div class="table-scroll" role="region" aria-label="All platforms" tabindex="0">
 <table>
@@ -139,12 +147,11 @@ const enrollSource = `{{define "enroll"}}
 </tbody>
 </table>
 </div>
-<p class="muted">Enrollment happens on the target machine: run <code>mach</code>
-there and scan the QR it prints{{if .Orgs}}. Orgs you can enroll into:
-{{range .Orgs}}<code>{{.}}</code> {{end}}— names will be
-<code>&lt;org&gt;-&lt;machine&gt;</code>{{else}} — then sign in to the control
-plane UI to approve it; the machine will be assigned to your
-organization{{end}}.</p>
+<div id="help-enroll" class="help-source" data-help-title="Set up this machine" hidden>
+  <p>Download the agent on the target machine, run it, and scan the QR it prints with a phone.</p>
+  <p>Approve the pairing in the control plane UI. The 12-character challenge code shown on the machine's own console must be typed on the phone — it is never in the QR or this page.</p>
+  <p>Machine names are <code>&lt;org&gt;-&lt;machine&gt;</code>{{if .Orgs}}. Orgs you can enroll into: {{range .Orgs}}<code>{{.}}</code> {{end}}{{else}}. Sign in to the control plane UI to approve enrollments; the machine is assigned to your organization.{{end}}</p>
+</div>
 {{end}}`
 
 // One template set holds both defines: "enroll" (the page body) and
@@ -237,8 +244,9 @@ func (s *Server) handleEnrollRoot(w http.ResponseWriter, r *http.Request) {
 	// One string serves as both the tab title and the page's h1 (see the shell),
 	// so it is written to read as a heading: "set up this machine" addresses the
 	// person on the target host, which "a machine" did not.
-	s.renderIntoShell(w, http.StatusOK, uiShellData{Title: "mach — set up this machine", Public: true},
-		enrollTemplate, "enroll", enrollPageData{enrollData: data, Tabs: enrollTabs})
+	s.renderIntoShell(w, http.StatusOK, uiShellData{
+		Title: "mach — set up this machine", Public: true, ShowUILink: s.ui != nil,
+	}, enrollTemplate, "enroll", enrollPageData{enrollData: data, Tabs: enrollTabs})
 }
 
 // handleEnrollPlatform serves one platform's recommendation as a fragment, for

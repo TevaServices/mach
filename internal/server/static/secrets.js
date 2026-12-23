@@ -137,16 +137,16 @@
 					return "the new key is accepted, but this browser could not store the pin; every later push will re-ask";
 				}
 				clearRePin();
-				pinNote = "Re-pinned " + machine + " to " + fp + ". ";
+				pinNote = "Re-pinned " + machine + ". ";
 			} else {
 				rePinChallenge(container.querySelector("#secret-push-form"), machine, pinned, fp);
 				return "";
 			}
 		} else if (!pinned) {
 			if (writePin(machine, fp)) {
-				pinNote = "Pinned the E2E key for " + machine + " (" + fp + "). A later change is refused until you re-pin it here. ";
+				pinNote = "Pinned " + machine + " (" + fp + "). ";
 			} else {
-				pinNote = "Pinned the E2E key for " + machine + " (" + fp + ") for this page-load only; this browser cannot store pins, so later pushes cannot detect a key change. ";
+				pinNote = "Pinned " + machine + " for this page only (storage unavailable). ";
 			}
 		} else {
 			clearRePin();
@@ -241,7 +241,7 @@
 			if (ok === false) {
 				setNote(form, "The control plane refused the push; the error is above.", true);
 			} else {
-				setNote(form, res.pinNote + "Sealed and pushed " + name + " to " + machine + "; the control plane cannot read what was sent.", false);
+				setNote(form, res.pinNote + "Pushed " + name + " to " + machine + " (sealed).", false);
 			}
 		}).catch(() => {
 			setNote(form, "The push could not be delivered; nothing was changed by this browser. Try again.", true);
@@ -260,12 +260,14 @@
 		const asset = container.dataset.machAsset || "";
 		const go = new Go();
 		WebAssembly.instantiateStreaming(fetch("/static/mach-seal.wasm?v=" + encodeURIComponent(asset)), go.importObject)
-			.then((res) => go.run(res.instance))
-			.then(() => {
+			.then((res) => {
+				// go.run registers the Go exports before it parks; its promise only
+				// settles when the program exits, which this one never does.
+				go.run(res.instance).catch(() => {});
 				wasmReady = true;
-			const form = document.getElementById("secret-push-form");
-			setNote(form, "Seal support loaded. Values you type are sealed in this browser; the first push to a machine pins its key here.", false);
-		})
+				const form = document.getElementById("secret-push-form");
+				setNote(form, "Seal support ready — values are sealed in this browser.", false);
+			})
 			.catch((err) => {
 				const form = document.getElementById("secret-push-form");
 				setNote(form, "The seal support failed to load (" + (err && err.message ? err.message : "unknown") + ") — pushing from the browser is disabled. Use `mach secrets push <machine> NAME --value-file -`.", true);

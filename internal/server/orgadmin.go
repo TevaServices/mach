@@ -26,8 +26,10 @@ type orgRow struct {
 }
 
 type orgsData struct {
-	Rows []orgRow
-	CSRF string
+	Rows        []orgRow
+	Superadmins []store.Member
+	Super       bool
+	CSRF        string
 	// Notice is the fixed sentence for the action that just happened, rendered
 	// out of band by the *action* defines. See fleetData.Notice.
 	Notice string
@@ -36,11 +38,21 @@ type orgsData struct {
 // memberData is one org's membership view. Keys are org-bound rows now, so
 // the org page lists exactly the keys whose binding is this org — a stored
 // fact, not a derivation from the scope text.
+type newAPIKeyView struct {
+	Name   string
+	Secret string
+	Scopes string
+	Org    string
+}
+
 type memberData struct {
 	Org        string
 	Pinned     bool
 	Machines   []fleetRow
 	ScopedKeys []store.APIKeyInfo
+	Members    []store.Member
+	CanAdmin   bool
+	NewKey     *newAPIKeyView
 	// CanRemove gates the remove-org form: only a superadmin sees it. An org
 	// with machines cannot be removed at all (store.DeleteOrg refuses), and
 	// a pinned org cannot be removed from the UI.
@@ -122,12 +134,14 @@ func (s *Server) orgMembership(org string, sess uiSession) (memberData, error) {
 	_, data.E2EOverridden = storedE2E(s.st, e2eOrgKey(org))
 	data.E2EPinned = strings.TrimSpace(os.Getenv(e2eEnv)) != ""
 	for _, m := range machines {
+		e2e := s.e2eStateForMachineRow(&m)
 		data.Machines = append(data.Machines, fleetRow{
 			ID: m.ID, Name: m.Name, Hostname: m.Hostname, OS: m.OS, Arch: m.Arch,
 			AgentVer:  m.AgentVer,
 			AgentSkew: m.AgentVer != "" && m.AgentVer != version.Version,
 			Online:    online[m.Name],
 			Blocked:   m.Blocked, Revoked: m.Revoked, Temporary: m.Temporary,
+			E2EEnabled: e2e.Enabled, E2EMode: e2e.Mode, E2EReason: e2e.Reason,
 		})
 	}
 	// Keys are org-bound rows now, so membership is a stored fact and the
@@ -139,6 +153,12 @@ func (s *Server) orgMembership(org string, sess uiSession) (memberData, error) {
 		return memberData{}, err
 	}
 	data.ScopedKeys = keys
+	members, err := s.st.ListMembers(org)
+	if err != nil {
+		return memberData{}, err
+	}
+	data.Members = members
+	data.CanAdmin = sess.uiCanAdminOrg(org)
 	data.CanRemove = sess.isSuper() && !data.Pinned
 	return data, nil
 }
@@ -268,6 +288,21 @@ func (s *Server) handleUIOrgE2E(w http.ResponseWriter, r *http.Request, sess uiS
 	s.refreshOrgs(w, r, sess, "e2eset")
 }
 
+// orgsViewData loads the org list and, for a superadmin, the global
+// superadmin rows. The superadmin list is never loaded for a non-super
+// session, so a tenant admin cannot enumerate control-plane identities.
+func (s *Server) orgsViewData(sess uiSession, rows []orgRow, notice string) (orgsData, error) {
+	d := orgsData{Rows: rows, CSRF: sess.CSRF, Notice: notice, Super: sess.isSuper()}
+	if d.Super {
+		members, err := s.st.ListMembers(store.SuperOrg)
+		if err != nil {
+			return orgsData{}, err
+		}
+		d.Superadmins = members
+	}
+	return d, nil
+}
+
 func (s *Server) refreshOrgs(w http.ResponseWriter, r *http.Request, sess uiSession, noticeCode string) {
 	if r.Header.Get("HX-Request") != "" {
 		rows, err := s.orgRows()
@@ -275,10 +310,31 @@ func (s *Server) refreshOrgs(w http.ResponseWriter, r *http.Request, sess uiSess
 			s.uiFail(w, r, http.StatusInternalServerError, "The database could not be read. Nothing was changed.")
 			return
 		}
-		s.renderFragment(w, sess, uiTmpl, "orgsaction", orgsData{
-			Rows: rows, CSRF: sess.CSRF, Notice: uiNoticeText(noticeCode),
-		})
+		data, err := s.orgsViewData(sess, rows, uiNoticeText(noticeCode))
+		if err != nil {
+			s.uiFail(w, r, http.StatusInternalServerError, "The database could not be read. Nothing was changed.")
+			return
+		}
+		s.renderFragment(w, sess, uiTmpl, "orgsaction", data)
 		return
 	}
 	http.Redirect(w, r, "/ui/orgs?n="+noticeCode, http.StatusSeeOther)
+}
+
+// renderOrgAction returns the refreshed org page content after an action on
+// one org. It targets #org-main for htmx and redirects back to the org page
+// (with the fixed notice code) for a plain form post.
+func (s *Server) renderOrgAction(w http.ResponseWriter, r *http.Request, sess uiSession, org, noticeCode string) {
+	data, err := s.orgMembership(org, sess)
+	if err != nil {
+		s.uiFail(w, r, http.StatusInternalServerError, "The database could not be read. Nothing was changed.")
+		return
+	}
+	data.CSRF = sess.CSRF
+	data.Notice = uiNoticeText(noticeCode)
+	if r.Header.Get("HX-Request") != "" {
+		s.renderFragment(w, sess, uiTmpl, "memberaction", data)
+		return
+	}
+	http.Redirect(w, r, "/ui/orgs/"+org+"?n="+noticeCode, http.StatusSeeOther)
 }

@@ -363,6 +363,8 @@ func (s *Server) Routes() http.Handler {
 		mux.HandleFunc("GET /ui/confirm/clear", s.uiGet(s.handleUIConfirmClear))
 		mux.HandleFunc("GET /ui/orgs", s.uiGet(s.handleUIOrgs))
 		mux.HandleFunc("GET /ui/orgs/{org}", s.uiGet(s.handleUIOrgMember))
+		mux.HandleFunc("GET /ui/audit", s.uiGet(s.handleUIAudit))
+		mux.HandleFunc("GET /ui/approvals/history", s.uiGet(s.handleUIApprovalsHistory))
 		mux.HandleFunc("GET /ui/login", s.handleUILogin)
 		mux.HandleFunc("GET /ui/callback", s.handleUICallback)
 		mux.HandleFunc("POST /ui/logout", s.uiPost(s.handleUILogout))
@@ -371,6 +373,7 @@ func (s *Server) Routes() http.Handler {
 		mux.HandleFunc("POST /ui/unblock", s.uiPost(s.handleUIUnblock))
 		mux.HandleFunc("POST /ui/revoke", s.uiPost(s.handleUIRevoke))
 		mux.HandleFunc("POST /ui/delete", s.uiPost(s.handleUIDelete))
+		mux.HandleFunc("POST /ui/exec", s.uiPost(s.handleUIExec))
 		mux.HandleFunc("GET /ui/approvals", s.uiGet(s.handleUIApprovals))
 		mux.HandleFunc("POST /ui/approve", s.uiPost(s.handleUIApprove))
 		mux.HandleFunc("POST /ui/deny", s.uiPost(s.handleUIDeny))
@@ -378,6 +381,12 @@ func (s *Server) Routes() http.Handler {
 		mux.HandleFunc("POST /ui/orgs/add", s.uiPost(s.handleUIOrgAdd))
 		mux.HandleFunc("POST /ui/orgs/remove", s.uiPost(s.handleUIOrgRemove))
 		mux.HandleFunc("POST /ui/orgs/e2e", s.uiPost(s.handleUIOrgE2E))
+		mux.HandleFunc("POST /ui/orgs/keys/add", s.uiPost(s.handleUIKeyAdd))
+		mux.HandleFunc("POST /ui/orgs/keys/revoke", s.uiPost(s.handleUIKeyRevoke))
+		mux.HandleFunc("POST /ui/orgs/members/add", s.uiPost(s.handleUIMemberAdd))
+		mux.HandleFunc("POST /ui/orgs/members/remove", s.uiPost(s.handleUIMemberRemove))
+		mux.HandleFunc("POST /ui/superadmins/add", s.uiPost(s.handleUISuperadminAdd))
+		mux.HandleFunc("POST /ui/superadmins/remove", s.uiPost(s.handleUISuperadminRemove))
 
 		// Secrets (internal/server/uisecrets.go): the names-only registry page,
 		// a browser-side-sealed push (the wasm build of internal/e2e seals in

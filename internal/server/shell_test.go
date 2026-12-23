@@ -125,6 +125,26 @@ func TestUIPagesHaveLandmarksAndASkipLink(t *testing.T) {
 	}
 }
 
+// The root download page links to the operator UI when one is configured, and
+// never offers a link to a route that would 404 when OIDC is absent.
+func TestEnrollmentRootLinksToUIOnlyWhenConfigured(t *testing.T) {
+	s, _, p := newUITestServer(t)
+	h := s.Routes()
+	_ = p
+
+	pub := uiGetPage(t, h, nil, "/")
+	if !strings.Contains(pub, `href="/ui"`) {
+		t.Error("the configured root page does not link to the admin UI")
+	}
+
+	clearOIDCEnv(t)
+	plain, _ := newAuthTestServer(t)
+	body := uiGetPage(t, plain.Routes(), nil, "/")
+	if strings.Contains(body, `href="/ui"`) {
+		t.Error("the root page links to /ui even though the UI is not configured")
+	}
+}
+
 // aria-current marks the page you are on, and it is derived from which template
 // rendered rather than from the page's title.
 func TestUINavMarksTheCurrentPage(t *testing.T) {

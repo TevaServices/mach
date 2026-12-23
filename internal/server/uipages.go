@@ -47,6 +47,40 @@ type fleetData struct {
 	Notice string
 }
 
+// Fleet summary counts. Methods on the view model keep the polled fragment and
+// the full page in agreement: every caller builds fleetData from rows alone.
+func (d fleetData) Total() int { return len(d.Rows) }
+
+func (d fleetData) OnlineCount() int {
+	n := 0
+	for _, r := range d.Rows {
+		if r.Online && !r.Revoked {
+			n++
+		}
+	}
+	return n
+}
+
+func (d fleetData) BlockedCount() int {
+	n := 0
+	for _, r := range d.Rows {
+		if r.Blocked && !r.Revoked {
+			n++
+		}
+	}
+	return n
+}
+
+func (d fleetData) RevokedCount() int {
+	n := 0
+	for _, r := range d.Rows {
+		if r.Revoked {
+			n++
+		}
+	}
+	return n
+}
+
 type deleteConfirmData struct {
 	// ID is set only when the confirmation was opened from a machine page; it
 	// rides back on the confirming POST so the handler can leave for the fleet
@@ -69,6 +103,11 @@ type uiShellData struct {
 	// both advertise an admin surface and offer links that only bounce to a
 	// sign-in that visitor cannot complete.
 	Public bool
+	// ShowUILink adds the one admin link a public page is allowed to carry: an
+	// explicit "open the admin UI" link on the root download page. It is set only
+	// when the UI is configured (routes registered), so it never points at a 404,
+	// and it carries no operator chrome or build identity.
+	ShowUILink bool
 	// Version is the control plane's own version, rendered next to the signed-in
 	// operator. It is set only for a page rendered for a live session: the
 	// enrollment page is anonymous, and so are the sign-in message pages (which
@@ -119,50 +158,68 @@ const shellSource = `<!doctype html>
 <meta name="htmx-config" content='{"includeIndicatorStyles":false}'>
 <title>{{.Title}}</title>
 <link rel="stylesheet" href="/static/ui.css?v={{.AssetVersion}}">
-{{/* htmx and app.js drive every page. The two scripts below serve only the
-     secrets page: wasm_exec.js is the Go js/wasm runtime (vendored, like
-     htmx), and secrets.js loads the seal wasm and wires the push form.
-     Pages that never compile wasm get no wasm script at all, so the one
-     page's relaxation stays one page's. */}}
+{{/* htmx and app.js drive every page. wasm_exec.js and the page-specific
+     script serve the two pages that compile the browser seal wasm: the
+     secrets page (secrets.js, push form) and the machine page (exec.js,
+     sealed one-shot commands). Pages that never compile wasm get neither
+     script, so the wasm-unsafe-eval CSP relaxation stays scoped to them. */}}
 <script src="/static/htmx.min.js?v={{.AssetVersion}}" defer></script>
 <script src="/static/app.js?v={{.AssetVersion}}" defer></script>
-{{if eq .Page "secrets"}}<script src="/static/wasm_exec.js?v={{.AssetVersion}}" defer></script>
-<script src="/static/secrets.js?v={{.AssetVersion}}" defer></script>{{end}}
-</head><body hx-headers='{"X-CSRF-Token":"{{.CSRF}}"}'>
-{{if not .Public}}<a class="skip-link" href="#main">Skip to content</a>
-<header class="site-header"><nav aria-label="Main">
-  <span class="nav-links">
-    <a href="/ui" {{if or (eq .Page "fleet") (eq .Page "machine")}}aria-current="page"{{end}}>Fleet</a>
-    <a href="/ui/secrets" {{if eq .Page "secrets"}}aria-current="page"{{end}}>Secrets</a>
-    <a href="/ui/orgs" {{if or (eq .Page "orgs") (eq .Page "orgmember")}}aria-current="page"{{end}}>Orgs</a>
-  </span>
-  {{/* .nav-right is one group pushed to the end of the row. The reading order
-       inside it is build identity then account, so the account actions are
-       rightmost — which is what the old markup got wrong: .who carried
-       margin-left:auto and the version span was its following sibling, so the
-       rightmost thing on the page was "mach-server <version>" and the email and
-       Sign out sat to its left. */}}
-  <span class="nav-right">
-  {{/* Deliberately a sibling of the CSRF block below, not a child of it, so the
-       session check in renderPage is the single gate that withholds this.
-       Nesting it inside that block would look right and be wrong: a second,
-       implicit gate would hide the first from any test, so a later refactor
-       could move this span and leak the version with the tests still green.
-       The .nav-right wrapper is presentational and does not change that: the
-       two {{if}}s stay siblings. */}}
-  {{if .Version}}<span class="muted" title="the control plane build managing this fleet">mach-server {{.Version}}</span>{{end}}
-  {{if .CSRF}}
-  <span class="who">{{if .Email}}{{.Email}}{{else}}{{.Subject}}{{end}}
-    <form class="inline" method="post" action="/ui/logout">
-      <input type="hidden" name="csrf" value="{{.CSRF}}">
-      <button type="submit">Sign out</button>
-    </form>
-  </span>
-  {{end}}
-  </span>
-</nav></header>{{end}}
+{{if or (eq .Page "secrets") (eq .Page "machine")}}<script src="/static/wasm_exec.js?v={{.AssetVersion}}" defer></script>{{end}}
+{{if eq .Page "secrets"}}<script src="/static/secrets.js?v={{.AssetVersion}}" defer></script>{{end}}
+{{if eq .Page "machine"}}<script src="/static/exec.js?v={{.AssetVersion}}" defer></script>{{end}}
+</head><body class="ui-body{{if .Public}} is-public{{end}}" hx-headers='{"X-CSRF-Token":"{{.CSRF}}"}'>
+{{if .Public}}
+<div class="public-bar">
+  <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">m</span><span class="brand-name">mach</span></a>
+  {{if .ShowUILink}}<a class="btn btn-sm btn-primary" href="/ui">Open admin UI <span aria-hidden="true">&rarr;</span></a>{{end}}
+</div>
 <main id="main">
-<h1>{{.Title}}</h1>
+<div class="page-heading"><h1>{{.Title}}</h1><button type="button" class="help-btn" data-help-open="help-{{.Page}}" aria-label="Help for this page">?</button></div>
+{{.Content}}
+</main>
+{{else}}
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <a class="brand" href="/ui"><span class="brand-mark" aria-hidden="true">m</span><span class="brand-text"><span class="brand-name">mach</span><span class="brand-sub">Control plane</span></span></a>
+  <nav aria-label="Main">
+    <span class="nav-links">
+      <a href="/ui"{{if or (eq .Page "fleet") (eq .Page "machine")}} aria-current="page"{{end}}><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Fleet</a>
+      <a href="/ui/approvals/history"{{if eq .Page "approvalshistory"}} aria-current="page"{{end}}><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3 8-8"/><path d="M20 12v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9"/></svg>Approvals</a>
+      <a href="/ui/audit"{{if eq .Page "audit"}} aria-current="page"{{end}}><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg>Audit</a>
+      <a href="/ui/secrets"{{if eq .Page "secrets"}} aria-current="page"{{end}}><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l3 3M14 9l2 2"/></svg>Secrets</a>
+      <a href="/ui/orgs"{{if or (eq .Page "orgs") (eq .Page "orgmember")}} aria-current="page"{{end}}><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V8l8-4 8 4v12"/><path d="M9 20v-5h6v5M9 10h.01M15 10h.01"/></svg>Orgs</a>
+    </span>
+    {{/* .nav-right is one group pushed to the end of the nav. The reading order
+         inside it is build identity then account, so the account actions are
+         rightmost — which is what the old markup got wrong: .who carried
+         margin-left:auto and the version span was its following sibling, so the
+         rightmost thing on the page was "mach-server <version>" and the email and
+         Sign out sat to its left. */}}
+    <span class="nav-right">
+    {{/* Deliberately a sibling of the CSRF block below, not a child of it, so the
+         session check in renderPage is the single gate that withholds this.
+         Nesting it inside that block would look right and be wrong: a second,
+         implicit gate would hide the first from any test, so a later refactor
+         could move this span and leak the version with the tests still green.
+         The .nav-right wrapper is presentational and does not change that: the
+         two {{if}}s stay siblings. */}}
+    {{if .Version}}<span class="build" title="the control plane build managing this fleet">mach-server {{.Version}}</span>{{end}}
+    {{if .CSRF}}
+    <span class="who">
+      <span class="avatar" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg></span>
+      <span class="who-text">{{if .Email}}{{.Email}}{{else}}{{.Subject}}{{end}}</span>
+      <form class="inline" method="post" action="/ui/logout">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <button type="submit" class="btn-ghost">Sign out</button>
+      </form>
+    </span>
+    {{end}}
+    </span>
+  </nav>
+</header>
+<main id="main">
+<div class="page-heading"><h1>{{.Title}}</h1><button type="button" class="help-btn" data-help-open="help-{{.Page}}" aria-label="Help for this page">?</button></div>
 {{/* Two live regions, split by urgency rather than by looks. A refusal is the
      operator's own action coming back and should interrupt, so it is role="alert"
      (assertive). A confirmation arriving a beat after a click should not, so it is
@@ -178,6 +235,14 @@ const shellSource = `<!doctype html>
 <div id="ui-notice" role="status">{{if .Notice}}<p class="notice">{{.Notice}}</p>{{end}}</div>
 {{.Content}}
 </main>
+{{end}}
+<dialog id="help-dialog" class="help-dialog" aria-labelledby="help-dialog-title">
+  <div class="help-dialog-head">
+    <h2 id="help-dialog-title">Help</h2>
+    <button type="button" class="btn btn-sm" data-help-close>Close</button>
+  </div>
+  <div class="help-dialog-body" data-help-body></div>
+</dialog>
 </body></html>`
 
 // shellTemplate is the page chrome. Content is inserted as template.HTML, which
@@ -203,13 +268,21 @@ const fleetInnerSource = `{{define "fleettable"}}
      they announce changes the operator caused. */}}
 <div id="fleet-table" aria-live="off">
 {{if not .Rows}}
-  <p class="muted">No machines enrolled yet. <a href="/">Enrollment page</a></p>
+  <div class="empty-state">
+    <p><strong>No machines enrolled.</strong> <a href="/">Enrollment page</a></p>
+  </div>
 {{else}}
+  <div class="stats-grid">
+    <div class="stat-card"><span class="stat-label">Machines</span><strong class="stat-value">{{.Total}}</strong></div>
+    <div class="stat-card"><span class="stat-label">Online</span><strong class="stat-value stat-ok">{{.OnlineCount}}</strong></div>
+    <div class="stat-card"><span class="stat-label">Blocked</span><strong class="stat-value stat-warn">{{.BlockedCount}}</strong></div>
+    <div class="stat-card"><span class="stat-label">Revoked</span><strong class="stat-value stat-bad">{{.RevokedCount}}</strong></div>
+  </div>
   <div class="table-scroll" role="region" aria-label="Fleet" tabindex="0">
   <table>
   <caption class="sr-only">Enrolled machines, their state, and the actions available for each</caption>
   <thead><tr>
-    <th scope="col">Machine</th><th scope="col">State</th><th scope="col">Platform</th><th scope="col">Agent</th><th scope="col">Actions</th>
+    <th scope="col">Machine</th><th scope="col">State</th><th scope="col">Platform</th><th scope="col">E2E</th><th scope="col">Agent</th><th scope="col">Actions</th>
   </tr></thead>
   <tbody>
   {{range .Rows}}
@@ -223,6 +296,7 @@ const fleetInnerSource = `{{define "fleettable"}}
         {{else}}<span class="badge offline">offline</span>{{end}}
       </td>
       <td>{{.OS}}/{{.Arch}}</td>
+      <td>{{if .E2EEnabled}}<span class="badge online" title="sealed exec is accepted for this org">on</span>{{else}}<span class="badge blocked" title="{{.E2EReason}}">off</span>{{end}}</td>
       <td>{{.AgentVer}}{{if .AgentSkew}} <span class="badge" title="this agent reports a different version than this control plane">differs</span>{{end}}</td>
       <td>
         <div class="row-actions">
@@ -283,7 +357,19 @@ const fleetSource = `{{define "fleet"}}
      (the approvals define) re-establishes the poll on itself, so the loop
      sustains across swaps. The page render carries no approval data — the
      first poll arrives within five seconds, before a decision is realistic. */}}
-<div id="approvals-panel" hx-get="/ui/approvals" hx-trigger="every 5s" hx-target="#approvals-panel" hx-swap="outerHTML" aria-label="Pending command approvals"></div>
+<div id="approvals-panel" class="panel section-panel" hx-get="/ui/approvals" hx-trigger="every 5s" hx-target="#approvals-panel" hx-swap="outerHTML" aria-label="Pending command approvals">
+<h2>Pending approvals</h2>
+</div>
+<div id="help-fleet" class="help-source" data-help-title="Fleet" hidden>
+  <p>Every machine enrolled on this control plane. State, platform, agent version and the org's E2E posture are shown per row.</p>
+  <ul>
+    <li><strong>Online</strong>: the agent is connected and can receive commands.</li>
+    <li><strong>Blocked</strong>: the agent stays connected, but no commands are dispatched.</li>
+    <li><strong>Revoked</strong>: its key can never re-enroll and its name stays reserved. Delete frees the name.</li>
+    <li><strong>Temporary</strong>: an in-memory session from plain <code>mach</code>; the name can be taken over.</li>
+  </ul>
+  <p><strong>Pending approvals</strong> lists commands the fleet-wide policy refused. Approving allows that exact command once or for the machine's session.</p>
+</div>
 {{end}}`
 
 // deleteConfirmSource renders the typed-name confirmation into #confirm. It sits
@@ -316,6 +402,7 @@ const deleteConfirmSource = `{{define "deleteconfirm"}}
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <label>Type <code>{{.Name}}</code> to confirm
       <input type="text" name="confirm_name" autocomplete="off" autofocus></label>
+    <label class="check"><input type="checkbox" name="purge_audit" value="1"> Also purge this machine's audit history</label>
     <p class="row-actions">
       <button class="btn-primary" type="submit">Delete permanently</button>
       <button type="button" hx-get="/ui/confirm/clear" hx-target="#confirm"
@@ -353,6 +440,7 @@ const deleteConfirmPageSource = `{{define "deleteconfirmpage"}}
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <label>Type <code>{{.Name}}</code> to confirm
       <input type="text" name="confirm_name" autocomplete="off" autofocus></label>
+    <label class="check"><input type="checkbox" name="purge_audit" value="1"> Also purge this machine's audit history</label>
     <p class="row-actions">
       <button class="btn-primary" type="submit">Delete permanently</button>
       <a class="btn" href="/ui">Cancel</a>
@@ -390,11 +478,12 @@ const deleteConfirmPageSource = `{{define "deleteconfirmpage"}}
 // through approvalsaction, whose response replaces the whole panel and carries
 // the notice out of band — the same shape every other fleet action uses.
 const approvalsSource = `{{define "approvals"}}
-<div id="approvals-panel" hx-get="/ui/approvals" hx-trigger="every 5s" hx-target="#approvals-panel" hx-swap="outerHTML">
-<div class="table-scroll" role="region" aria-label="Pending command approvals" tabindex="0">
+<div id="approvals-panel" class="panel section-panel" hx-get="/ui/approvals" hx-trigger="every 5s" hx-target="#approvals-panel" hx-swap="outerHTML">
+<h2>Pending approvals</h2>
 {{if not .Approvals}}
   <p class="muted">No commands are waiting for approval.</p>
 {{else}}
+<div class="table-scroll" role="region" aria-label="Pending command approvals" tabindex="0">
   <table>
   <caption class="sr-only">Commands the fleet-wide policy refused, waiting for a decision</caption>
   <thead><tr>
@@ -411,7 +500,8 @@ const approvalsSource = `{{define "approvals"}}
         <form class="inline" method="post" action="/ui/approve" hx-post="/ui/approve" hx-target="#approvals-panel" hx-swap="outerHTML">
           <input type="hidden" name="id" value="{{.ID}}">
           <input type="hidden" name="csrf" value="{{$.CSRF}}">
-          <button type="submit">Approve once</button>
+          <button type="submit" name="scope" value="once">Approve once</button>
+          <button type="submit" name="scope" value="session">Allow session</button>
         </form>
         <form class="inline" method="post" action="/ui/deny" hx-post="/ui/deny" hx-target="#approvals-panel" hx-swap="outerHTML">
           <input type="hidden" name="id" value="{{.ID}}">
@@ -423,14 +513,96 @@ const approvalsSource = `{{define "approvals"}}
     </tr>
   {{end}}
   </tbody></table>
-{{end}}
   </div>
+{{end}}
 </div>
 {{end}}`
 
 // approvalsActionSource is the response to an approve/deny: the refreshed
 // panel plus the notice, out of band — the same shape as fleetaction.
 const approvalsActionSource = `{{define "approvalsaction"}}{{template "noticeoob" .}}{{template "approvals" .}}{{end}}`
+
+// approvalsHistorySource is the full approvals page: the API's status filter
+// over the queue, with actions for rows still pending. The fleet panel stays
+// the pending-only glance; this page is the complete record.
+const approvalsHistorySource = `{{define "approvalshistory"}}
+<div id="approvals-history">
+<nav class="filter-tabs" aria-label="Approval status">
+{{range .StatusTabs}}<a href="/ui/approvals/history?status={{.Key}}&amp;limit={{$.Limit}}"{{if eq .Key $.Status}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}
+</nav>
+<form class="filter-bar compact" method="get" action="/ui/approvals/history">
+  <input type="hidden" name="status" value="{{.Status}}">
+  <label>Rows
+    <select name="limit">
+      <option value="50"{{if eq .Limit 50}} selected{{end}}>50</option>
+      <option value="100"{{if eq .Limit 100}} selected{{end}}>100</option>
+      <option value="200"{{if eq .Limit 200}} selected{{end}}>200</option>
+    </select>
+  </label>
+  <div class="filter-actions"><button type="submit">Apply</button></div>
+</form>
+{{if not .Approvals}}
+  <div class="empty-state">
+    <p><strong>No {{if eq .Status "all"}}approval records{{else}}{{.Status}}{{end}}.</strong></p>
+  </div>
+{{else}}
+  <div class="table-scroll" role="region" aria-label="Command approvals" tabindex="0">
+  <table>
+  <caption class="sr-only">Command approval requests, their status, scope, timestamps and pending actions</caption>
+  <thead><tr>
+    <th scope="col">Machine</th>{{if .Super}}<th scope="col">Org</th>{{end}}<th scope="col">Command</th><th scope="col">Scope</th><th scope="col">Status</th><th scope="col">Created</th><th scope="col">Expires</th><th scope="col">Actions</th>
+  </tr></thead>
+  <tbody>
+  {{range .Approvals}}
+    <tr>
+      <td class="nowrap"><code>{{.Machine}}</code></td>
+      {{if $.Super}}<td class="nowrap"><code>{{.Org}}</code></td>{{end}}
+      <td><code>{{.Command}}</code></td>
+      <td class="muted">{{.Scope}}</td>
+      <td><span class="badge {{if eq .Status "pending"}}blocked{{else if eq .Status "approved"}}online{{else if eq .Status "denied"}}revoked{{else}}pinned{{end}}">{{.Status}}</span></td>
+      <td class="muted nowrap">{{.CreatedAt}}</td>
+      <td class="muted nowrap">{{.ExpiresAt}}</td>
+      <td>
+      {{if eq .Status "pending"}}
+        <div class="row-actions">
+        <form class="inline" method="post" action="/ui/approve" hx-post="/ui/approve" hx-target="#approvals-history" hx-swap="outerHTML">
+          <input type="hidden" name="id" value="{{.ID}}">
+          <input type="hidden" name="view" value="history">
+          <input type="hidden" name="status" value="{{$.Status}}">
+          <input type="hidden" name="limit" value="{{$.Limit}}">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <button type="submit" name="scope" value="once">Approve once</button>
+          <button type="submit" name="scope" value="session">Allow session</button>
+        </form>
+        <form class="inline" method="post" action="/ui/deny" hx-post="/ui/deny" hx-target="#approvals-history" hx-swap="outerHTML">
+          <input type="hidden" name="id" value="{{.ID}}">
+          <input type="hidden" name="view" value="history">
+          <input type="hidden" name="status" value="{{$.Status}}">
+          <input type="hidden" name="limit" value="{{$.Limit}}">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <button type="submit" class="danger">Deny</button>
+        </form>
+        </div>
+      {{else}}<span class="muted">-</span>{{end}}
+      </td>
+    </tr>
+  {{end}}
+  </tbody></table>
+  </div>
+{{end}}
+<div id="help-approvalshistory" class="help-source" data-help-title="Approvals" hidden>
+  <p>Commands refused by the fleet-wide exec policy wait here instead of being discarded.</p>
+  <ul>
+    <li><strong>Approve once</strong>: the command may run one time; the grant is spent by that run.</li>
+    <li><strong>Allow session</strong>: allowed until the machine's session ends or the machine is blocked, revoked or deleted.</li>
+    <li><strong>Deny</strong>: the refusal stands; the row stays as the record.</li>
+  </ul>
+  <p>Filters show resolved rows for the record. The fleet page's panel shows only pending commands.</p>
+</div>
+</div>
+{{end}}`
+
+const approvalsHistoryActionSource = `{{define "approvalshistoryaction"}}{{template "noticeoob" .}}{{template "approvalshistory" .}}{{end}}`
 
 const uiErrorSource = `{{define "uierror"}}<p class="error">{{.Msg}}</p>{{end}}`
 
@@ -481,9 +653,6 @@ const orgE2EActionSource = `{{define "orge2eaction"}}{{template "noticeoob" .}}{
 // every row of the list.
 const orgsSource = `{{define "orgs"}}
 <div id="orgs">
-<p class="muted">Machine names are <code>&lt;org&gt;-&lt;machine&gt;</code>.
-An org that came from the environment is pinned. Settings and removal are on
-each org's page.</p>
 <div class="table-scroll" role="region" aria-label="Orgs" tabindex="0">
 <table>
 <caption class="sr-only">Configured org prefixes, their machine counts, and their sealed-exec setting</caption>
@@ -508,7 +677,46 @@ each org's page.</p>
   <input type="text" name="org" placeholder="acme" autocomplete="off" required aria-label="Org name">
   <button type="submit">Add org</button>
 </form>
-<p class="muted">2-20 characters: letters, digits, hyphen.</p>
+<p class="muted">2-20 characters: letters, digits, hyphen. <span class="tip" data-tip="Machine names use this prefix: &lt;org&gt;-&lt;machine&gt;." tabindex="0">?</span></p>
+{{if .Super}}
+<h2>Superadmins ({{len .Superadmins}}) <span class="tip" data-tip="Superadmins manage every org and the org list. At least one must remain." tabindex="0">?</span></h2>
+{{if .Superadmins}}
+<div class="table-scroll" role="region" aria-label="Superadmins" tabindex="0">
+<table>
+<caption class="sr-only">Global superadmin memberships</caption>
+<thead><tr><th scope="col">Email</th><th scope="col">Added</th><th scope="col">Added by</th><th scope="col">Actions</th></tr></thead>
+<tbody>
+{{range .Superadmins}}
+<tr>
+  <td>{{.Email}}</td>
+  <td class="muted nowrap">{{.CreatedAt}}</td>
+  <td class="muted">{{if .CreatedBy}}{{.CreatedBy}}{{else}}-{{end}}</td>
+  <td>
+    <div class="row-actions">
+    <form class="inline" method="post" action="/ui/superadmins/remove" hx-post="/ui/superadmins/remove" hx-target="#orgs" hx-swap="outerHTML"
+          hx-confirm="Remove superadmin {{.Email}}? Any existing UI session for that identity is ended.">
+      <input type="hidden" name="email" value="{{.Email}}">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <button type="submit" class="danger">Remove</button>
+    </form>
+    </div>
+  </td>
+</tr>
+{{end}}
+</tbody></table>
+</div>
+{{end}}
+<form class="add-org" method="post" action="/ui/superadmins/add" hx-post="/ui/superadmins/add" hx-target="#orgs" hx-swap="outerHTML">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="email" name="email" placeholder="admin@example.com" autocomplete="off" required aria-label="Superadmin email">
+  <button type="submit">Add superadmin</button>
+</form>
+{{end}}
+<div id="help-orgs" class="help-source" data-help-title="Orgs" hidden>
+  <p>Machine names are <code>&lt;org&gt;-&lt;machine&gt;</code>. An org that comes from the environment (<code>MACH_ORG</code>/<code>MACH_ORGS</code>) is pinned and cannot be removed here.</p>
+  <p>Settings, machines, API keys and members live on each org's own page. Adding or removing an org is restricted to superadmins.</p>
+  <p><strong>Superadmins</strong> may manage every org and the global access list. At least one must remain.</p>
+</div>
 </div>
 {{end}}`
 
@@ -522,12 +730,8 @@ each org's page.</p>
 // the same setting rather than a statement about where the value comes from.
 const orgE2ESource = `{{define "orge2e"}}
 <div id="orge2e">
-<h2>Sealed exec (E2E)</h2>
-<p class="muted">With E2E on, one-shot commands are end-to-end encrypted: the
-control plane relays them without reading them. With it off, commands run in
-plaintext and the fleet-wide block list applies before dispatch.</p>
-{{if .E2EPinned}}<p class="notice">MACH_E2E pins every org to one value. A setting
-saved here is kept, and takes effect again once that pin is removed.</p>{{end}}
+<h2>Sealed exec (E2E) <span class="tip" data-tip="On: one-shot commands are end-to-end encrypted. Off: plaintext, readable by the fleet block list." tabindex="0">?</span></h2>
+{{if .E2EPinned}}<p class="notice">MACH_E2E pins every org; a saved setting takes effect when the pin is removed.</p>{{end}}
 {{if not .E2EOverridden}}<p class="muted">This org follows the fleet default.</p>{{end}}
 {{/* ONE form with three named submit buttons, not three forms with one hidden
      mode field each. The server contract is unchanged — it reads
@@ -572,11 +776,20 @@ saved here is kept, and takes effect again once that pin is removed.</p>{{end}}
 // such target — a successful removal should simply navigate to /ui/orgs, which
 // is exactly what the non-htmx redirect does.
 const memberSource = `{{define "orgmember"}}
-<p><a href="/ui/orgs">&larr; All orgs</a></p>
-{{if .Pinned}}<p class="muted">This org comes from the environment
-(<code>MACH_ORG</code>/<code>MACH_ORGS</code>), so it cannot be removed.</p>{{end}}
+<div id="org-main">
+<p><a href="/ui/orgs">&larr; All orgs</a>{{if .Pinned}} <span class="badge pinned" title="This org comes from MACH_ORG/MACH_ORGS">pinned by environment</span>{{end}}</p>
 
 {{template "orge2e" .}}
+
+{{if .NewKey}}
+<div class="panel key-reveal" role="status">
+  <h2>New API key: {{.NewKey.Name}}</h2>
+  <p class="muted">Copy this secret now — shown once; only a hash is stored.</p>
+  <p class="key-secret"><code id="new-key-secret">{{.NewKey.Secret}}</code>
+  <button type="button" data-copy="#new-key-secret">Copy</button></p>
+  <p class="muted">Scopes <code>{{.NewKey.Scopes}}</code> · org <code>{{.NewKey.Org}}</code></p>
+</div>
+{{end}}
 
 <h2>Machines ({{len .Machines}})</h2>
 {{if not .Machines}}<p class="muted">None.</p>{{else}}
@@ -596,28 +809,181 @@ const memberSource = `{{define "orgmember"}}
 {{end}}
 
 <h2>API keys of this org ({{len .ScopedKeys}})</h2>
-{{if not .ScopedKeys}}<p class="muted">None.</p>{{else}}
+{{if not .ScopedKeys}}<p class="muted">No API keys are bound to this org yet.</p>{{else}}
 <div class="table-scroll" role="region" aria-label="Keys bound to this org" tabindex="0">
 <table>
 <caption class="sr-only">API keys bound to this org</caption>
-<thead><tr><th scope="col">Key</th><th scope="col">Scopes</th><th scope="col">Created</th></tr></thead><tbody>
-{{range .ScopedKeys}}<tr><td><code>{{.Name}}</code></td><td><code>{{.Scopes}}</code></td>
-<td>{{.CreatedAt}}</td></tr>{{end}}
+<thead><tr><th scope="col">Key</th><th scope="col">Scopes</th><th scope="col">Created</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead><tbody>
+{{range .ScopedKeys}}<tr>
+<td><code>{{.Name}}</code></td><td><code>{{.Scopes}}</code></td>
+<td class="muted nowrap">{{.CreatedAt}}</td>
+<td>{{if .Revoked}}<span class="badge revoked">revoked</span>{{else}}<span class="badge online">active</span>{{end}}</td>
+<td>
+{{if and $.CanAdmin (not .Revoked)}}
+<div class="row-actions">
+<form class="inline" method="post" action="/ui/orgs/keys/revoke" hx-post="/ui/orgs/keys/revoke" hx-target="#org-main" hx-swap="outerHTML"
+      hx-confirm="Revoke API key {{.Name}}? It stops authenticating immediately; the row is kept as a tombstone.">
+  <input type="hidden" name="org" value="{{$.Org}}">
+  <input type="hidden" name="name" value="{{.Name}}">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <button type="submit" class="danger">Revoke</button>
+</form>
+</div>
+{{else}}<span class="muted">-</span>{{end}}
+</td>
+</tr>{{end}}
 </tbody></table>
 </div>
+{{end}}
+{{if .CanAdmin}}
+<form class="add-org" method="post" action="/ui/orgs/keys/add" hx-post="/ui/orgs/keys/add" hx-target="#org-main" hx-swap="outerHTML">
+  <input type="hidden" name="org" value="{{.Org}}">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="text" name="name" placeholder="key name" autocomplete="off" required aria-label="API key name">
+  <input type="text" name="scopes" list="key-scopes" value="exec:*" autocomplete="off" spellcheck="false" required aria-label="API key scopes">
+  <datalist id="key-scopes">
+    <option value="enroll"><option value="readonly"><option value="exec:*">
+  </datalist>
+  <button type="submit">Add key</button>
+  <span class="tip" data-tip="Scopes: enroll, readonly, exec:* or per-machine exec:m1|m2" tabindex="0">?</span>
+</form>
+{{end}}
+
+<h2>Members ({{len .Members}}) <span class="tip" data-tip="UI logins with a role in this org. Superadmins are global and live on the Orgs page." tabindex="0">?</span></h2>
+{{if not .Members}}<p class="muted">No org members yet.</p>{{else}}
+<div class="table-scroll" role="region" aria-label="Members of this org" tabindex="0">
+<table>
+<caption class="sr-only">UI members of this org and their roles</caption>
+<thead><tr><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Added</th><th scope="col">Actions</th></tr></thead><tbody>
+{{range .Members}}
+<tr>
+  <td>{{.Email}}</td>
+  <td><span class="badge pinned">{{.Role}}</span></td>
+  <td class="muted nowrap">{{.CreatedAt}}</td>
+  <td>
+  {{if $.CanAdmin}}
+  <div class="row-actions">
+  <form class="inline" method="post" action="/ui/orgs/members/remove" hx-post="/ui/orgs/members/remove" hx-target="#org-main" hx-swap="outerHTML"
+        hx-confirm="Remove {{.Email}} from {{$.Org}}? Any existing UI session for that identity is ended.">
+    <input type="hidden" name="org" value="{{$.Org}}">
+    <input type="hidden" name="email" value="{{.Email}}">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <button type="submit" class="danger">Remove</button>
+  </form>
+  </div>
+  {{else}}<span class="muted">-</span>{{end}}
+  </td>
+</tr>
+{{end}}
+</tbody></table>
+</div>
+{{end}}
+{{if .CanAdmin}}
+<form class="add-org" method="post" action="/ui/orgs/members/add" hx-post="/ui/orgs/members/add" hx-target="#org-main" hx-swap="outerHTML">
+  <input type="hidden" name="org" value="{{.Org}}">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="email" name="email" placeholder="person@example.com" autocomplete="off" required aria-label="Member email">
+  <select name="role" aria-label="Member role">
+    <option value="viewer">viewer</option>
+    <option value="operator">operator</option>
+    <option value="admin">admin</option>
+  </select>
+  <button type="submit">Add member</button>
+</form>
 {{end}}
 
 {{if and (not .Pinned) .CanRemove}}
 <h2>Remove this org</h2>
-<p class="muted">New machines can no longer enroll under the
-<code>{{.Org}}</code>- prefix; existing machines keep working. An org that still
-has machines cannot be removed.</p>
+<p class="muted">Stops new enrollments under <code>{{.Org}}</code>-; existing machines keep working. An org with machines cannot be removed.</p>
 <form method="post" action="/ui/orgs/remove">
   <input type="hidden" name="org" value="{{.Org}}">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <button type="submit" class="danger">Remove org</button>
 </form>
 {{end}}
+<div id="help-orgmember" class="help-source" data-help-title="Org administration" hidden>
+  <p>An org is a tenant boundary. Its machines, API keys, audit rows and approvals carry the org they belong to.</p>
+  <ul>
+    <li><strong>Sealed exec (E2E)</strong>: when on, one-shot commands are end-to-end encrypted and the control plane only sees metadata. Off means plaintext commands, so the fleet-wide block list can read them.</li>
+    <li><strong>API keys</strong> are bound to this org. Their scopes resolve inside it; the secret is shown once when created and only a salted hash is kept. Revoking keeps the row as a tombstone.</li>
+    <li><strong>Members</strong> are UI identities with a role: viewer (read), operator (execute + approve), admin (also manage keys, members and org settings). A superadmin is global and is managed on the Orgs page.</li>
+  </ul>
+  <p>An org from <code>MACH_ORG</code>/<code>MACH_ORGS</code> is pinned by the environment. Removing an org stops new enrollment under its prefix; an org that still has machines cannot be removed.</p>
+</div>
+</div>
+{{end}}`
+
+// memberActionSource is the response to an org-page key/member action: the
+// refreshed org content plus the out-of-band notice, swapped into #org-main.
+const memberActionSource = `{{define "memberaction"}}{{template "noticeoob" .}}{{template "orgmember" .}}{{end}}`
+
+// auditSource is the operator-facing audit trail. It renders the same rows
+// the console API's GET /v1/audit answers with, scoped to the session's orgs,
+// with a machine filter and a bounded limit. Output snippets are collapsed
+// behind <details> so a long log stays readable without hiding the command.
+const auditSource = `{{define "audit"}}
+<div id="audit-main">
+<form class="filter-bar" method="get" action="/ui/audit">
+  <label>Machine
+    <input type="text" list="audit-machines" name="machine" value="{{.Machine}}" placeholder="all machines" autocomplete="off" spellcheck="false">
+  </label>
+  <datalist id="audit-machines">{{range .Machines}}<option value="{{.}}">{{end}}</datalist>
+  <label>Rows
+    <select name="limit">
+      {{range .LimitOptions}}<option value="{{.}}"{{if eq . $.Limit}} selected{{end}}>{{.}}</option>{{end}}
+    </select>
+  </label>
+  <div class="filter-actions">
+    <button type="submit">Apply</button>
+    {{if .Machine}}<a class="btn" href="/ui/audit">Clear</a>{{end}}
+  </div>
+</form>
+{{if not .Rows}}
+  <div class="empty-state">
+    <p><strong>No audit entries.</strong></p>
+  </div>
+{{else}}
+  <div class="table-scroll" role="region" aria-label="Audit log" tabindex="0">
+  <table>
+  <caption class="sr-only">Audit log entries, newest first, with exit code and redacted output snippets</caption>
+  <thead><tr>
+    <th scope="col">Time</th>
+    {{if .Super}}<th scope="col">Org</th>{{end}}
+    <th scope="col">Machine</th><th scope="col">Command</th><th scope="col">Source</th><th scope="col">Exit</th><th scope="col">Output</th>
+  </tr></thead>
+  <tbody>
+  {{range .Rows}}
+    <tr>
+      <td class="muted nowrap">{{.TS}}</td>
+      {{if $.Super}}<td><code>{{.Org}}</code></td>{{end}}
+      <td class="nowrap"><a href="/ui/audit?machine={{.Machine | urlquery}}"><code>{{.Machine}}</code></a></td>
+      <td><code>{{.Command}}</code></td>
+      <td class="muted nowrap">{{.Source}}</td>
+      <td>{{if .ExitValid}}<span class="badge {{if eq .ExitCode 0}}online{{else}}revoked{{end}}">exit {{.ExitCode}}</span>{{else}}<span class="muted">-</span>{{end}}</td>
+      <td>
+      {{if or .Stdout .Stderr}}
+        <details class="snip-details">
+          <summary>show output</summary>
+          {{if .Stdout}}<p class="snip-label">stdout</p><pre class="audit-snip">{{.Stdout}}</pre>{{end}}
+          {{if .Stderr}}<p class="snip-label">stderr</p><pre class="audit-snip">{{.Stderr}}</pre>{{end}}
+        </details>
+      {{else}}<span class="muted">-</span>{{end}}
+      </td>
+    </tr>
+  {{end}}
+  </tbody></table>
+  </div>
+{{end}}
+<div id="help-audit" class="help-source" data-help-title="Audit log" hidden>
+  <p>Every dispatched command, refusal, approval decision, secret operation and UI action is recorded. Secret values are redacted when the row is written.</p>
+  <ul>
+    <li><strong>Exit</strong>: the command's real exit status; <code>126</code> is a policy/guard refusal and <code>-1</code> means its fate is unknown.</li>
+    <li><strong>Source</strong>: which API key or UI identity caused the row. Sealed commands are recorded as <code>[E2E sealed command]</code> with exit status only.</li>
+    <li><strong>Output</strong>: the captured stdout/stderr snippets, redacted where needed.</li>
+  </ul>
+  <p>Filter by machine and choose how many recent rows to show (up to 500). Rows are scoped to the orgs you may read.</p>
+</div>
+</div>
 {{end}}`
 
 // secretsSource is the secrets page: the registry's names for the orgs this
@@ -648,15 +1014,9 @@ has machines cannot be removed.</p>
 // names the page already shows.
 const secretsSource = `{{define "secrets"}}
 <div id="secrets-main" data-mach-seal="{{.SealJSON}}" data-mach-asset="{{.SealAssetVersion}}">
-<p class="muted">A secret's value lives only on the machines it was pushed to. Every list
-here shows NAMES only — the form masks the value and seals it in your browser
-to the target machine's end-to-end key, and this control plane relays the
-ciphertext without being able to read it. With E2E off for an org, pushing is
-refused rather than sent some weaker way.</p>
-{{if .Super}}<p class="muted">You are signed in as a superadmin, so every org's rows are listed.</p>{{end}}
+{{if .Super}}<p class="muted">Superadmin view: all orgs are listed.</p>{{end}}
 {{if not .Rows}}
-  <p class="muted">No secrets registered for the orgs you can see. Push one below —
-  or from a configured console: <code>mach secrets push &lt;machine&gt; NAME --value-file -</code></p>
+  <p class="muted">No secrets registered.</p>
 {{else}}
   <div class="table-scroll" role="region" aria-label="Registered secrets" tabindex="0">
   <table>
@@ -688,23 +1048,10 @@ refused rather than sent some weaker way.</p>
   {{end}}
   </tbody></table>
   </div>
-  <p class="muted">The Machines column is where this control plane last recorded the
-  name: a successful push, or the machine's own announcement of what it holds.
-  &ldquo;Not recorded&rdquo; (or a name with no machine) means no placement is
-  known yet — not that no machine holds the value.</p>
-  <p class="muted">Delete asks every reachable machine of the org to drop the value and
-  removes the name from this registry. A machine that is offline keeps its
-  value until it reconnects or the box is cleaned with
-  <code>mach secrets remove NAME</code>, and a machine that still holds
-  the value re-registers the name here at its next connect. Commands that
-  inject this name refuse until it is pushed again.</p>
 {{end}}
 <div id="secrets-confirm"></div>
 
-<h2>Add or update a secret</h2>
-<p class="muted">Pick the machine, NAME the secret, paste the value. Pushing the same
-NAME to the same machine again replaces the value; the machine keeps the
-secret's original registration time.</p>
+<h2>Add or update a secret <span class="tip" data-tip="Same NAME + machine replaces the value. Up to 4096 bytes." tabindex="0">?</span></h2>
 <datalist id="machines">{{range .Machines}}<option value="{{.}}">{{end}}</datalist>
 <div class="panel">
 <form id="secret-push-form" method="post" action="/ui/secrets/push">
@@ -713,17 +1060,25 @@ secret's original registration time.</p>
   <label>Machine
     <input list="machines" name="machine" autocomplete="off" spellcheck="false" required>
   </label>
-  <label>Name <span class="muted">(uppercase letters, digits and underscore)</span>
+  <label>Name <span class="tip" data-tip="Uppercase letters, digits and underscore; start with a letter or underscore." tabindex="0">?</span>
     <input name="name" pattern="[A-Z_][A-Z0-9_]*" autocomplete="off" spellcheck="false" required>
   </label>
-  <label>Value <span class="muted">(masked; never sent unsealed)</span>
+  <label>Value <span class="tip" data-tip="Masked and sealed in your browser. The control plane never sees it." tabindex="0">?</span>
     <input type="password" id="secret-value" autocomplete="off" required>
   </label>
   <p class="row-actions"><button type="submit">Seal and push</button></p>
-  <div id="seal-note" class="muted" role="status">Values are sealed in your
-  browser, so this server never sees them. With scripting unavailable, use a
-  configured console instead: <code>mach secrets push &lt;machine&gt; NAME --value-file -</code></div>
+  <div id="seal-note" class="muted" role="status">Loading seal support…</div>
 </form>
+</div>
+<div id="help-secrets" class="help-source" data-help-title="Secrets" hidden>
+  <p>Secret values live only on the target machines. Every list here shows <strong>names only</strong> — there is no value field for this control plane to read.</p>
+  <ul>
+    <li><strong>Push</strong>: the value is sealed in your browser to the machine's E2E key and relayed as ciphertext. If E2E is off for the org, pushing is refused rather than sent unencrypted.</li>
+    <li><strong>Browser pin</strong>: the first push from this browser pins the machine's key; a changed key refuses until you accept it by typing the machine's name.</li>
+    <li><strong>Machines</strong>: where the control plane last recorded the name (a successful push or the machine's own announcement). “Not recorded” means no placement is known yet, not that no machine holds it.</li>
+    <li><strong>Delete</strong>: removes the name from this org's registry and asks every reachable machine to drop it. Offline machines re-register it on reconnect until cleaned with <code>mach secrets remove NAME</code>.</li>
+  </ul>
+  <p>No scripting? Use a configured console: <code>mach secrets push &lt;machine&gt; NAME --value-file -</code>.</p>
 </div>
 </div>
 {{end}}`
@@ -746,9 +1101,7 @@ const secretsActionSource = `{{define "secretsaction"}}{{template "noticeoob" .}
 const secretDeleteConfirmSource = `{{define "secretdeleteconfirm"}}
 <div class="panel">
   <p>Delete <code>{{.Name}}</code> from org <code>{{.Org}}</code>?</p>
-  <p class="muted">The registry row goes away and every reachable machine of
-  this org is told to drop it; one that is offline keeps its value until it
-  reconnects or the box is cleaned.</p>
+  <p class="muted">Every reachable machine is told to drop it; an offline machine keeps it until reconnect.</p>
   <form method="post" action="/ui/secrets/delete" hx-post="/ui/secrets/delete" hx-target="#secrets-main" hx-swap="outerHTML">
     <input type="hidden" name="org" value="{{.Org}}">
     <input type="hidden" name="name" value="{{.Name}}">
@@ -771,9 +1124,7 @@ const secretDeleteConfirmSource = `{{define "secretdeleteconfirm"}}
 const secretDeleteConfirmPageSource = `{{define "secretdeleteconfirmpage"}}
 <div class="panel">
   <p>Delete <code>{{.Name}}</code> from org <code>{{.Org}}</code>?</p>
-  <p class="muted">The registry row goes away and every reachable machine of
-  this org is told to drop it; one that is offline keeps its value until it
-  reconnects or the box is cleaned.</p>
+  <p class="muted">Every reachable machine is told to drop it; an offline machine keeps it until reconnect.</p>
   <form method="post" action="/ui/secrets/delete">
     <input type="hidden" name="org" value="{{.Org}}">
     <input type="hidden" name="name" value="{{.Name}}">
@@ -799,7 +1150,7 @@ const secretDeleteConfirmPageSource = `{{define "secretdeleteconfirmpage"}}
 // lets the page render a machine that is offline.
 const machineSource = `{{define "machine"}}
 <div id="machine-main">
-<p><a href="/ui">&larr; Fleet</a></p>
+<p class="breadcrumbs"><a href="/ui">&larr; Fleet</a> <span class="muted">/</span> <a href="/ui/audit?machine={{.Name | urlquery}}">Audit log</a></p>
 <div class="panel">
   <p><code>{{.Name}}</code>
     <span class="muted">in org <code>{{.Org}}</code></span></p>
@@ -814,6 +1165,7 @@ const machineSource = `{{define "machine"}}
     <dt>Hostname</dt><dd>{{if .Hostname}}{{.Hostname}}{{else}}-{{end}}</dd>
     <dt>Platform</dt><dd>{{if .OS}}{{.OS}}/{{.Arch}}{{else}}-{{end}}</dd>
     <dt>Agent</dt><dd>{{if .AgentVer}}{{.AgentVer}}{{if .AgentSkew}} <span class="badge" title="this agent reports a different version than this control plane">differs</span>{{end}}{{else}}-{{end}}</dd>
+    <dt>Sealed exec</dt><dd>{{if .E2EEnabled}}<span class="badge online" title="Sealed exec is accepted for this org">on</span>{{else}}<span class="badge blocked" title="{{.E2EReason}}">off</span>{{end}}</dd>
     <dt>Enrolled</dt><dd>{{.CreatedAt}}</dd>
   </dl>
 </div>
@@ -856,18 +1208,65 @@ const machineSource = `{{define "machine"}}
     <button type="submit" class="danger">Delete</button>
   </form>
 </div>
+{{if not .Revoked}}
+<details class="danger-zone">
+  <summary>Purge audit and revoke this machine</summary>
+  <p class="muted">Erases this machine's command history and revokes it in one action. Type the machine name to confirm.</p>
+  <form method="post" action="/ui/revoke" hx-post="/ui/revoke" hx-target="#machine-main" hx-swap="outerHTML">
+    <input type="hidden" name="machine" value="{{.Name}}">
+    <input type="hidden" name="view" value="machine">
+    <input type="hidden" name="id" value="{{.ID}}">
+    <input type="hidden" name="purge_audit" value="1">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label>Type <code>{{.Name}}</code> to confirm
+      <input type="text" name="confirm_name" autocomplete="off"></label>
+    <p class="row-actions"><button type="submit" class="danger">Revoke and purge audit</button></p>
+  </form>
+</details>
+{{end}}
 <div id="machine-confirm"></div>
 </div>
 
-<h2>Secrets on this machine</h2>
-<p class="muted">Names only. A secret's value lives in this machine's own store;
-the control plane records a name here when a push succeeds or the machine
-announces what it holds, and never receives the value. The list is the last
-recorded evidence — a local <code>mach secrets remove</code> shows up at the
-machine's next announcement. Delete removes the name from this org's registry
-and asks every reachable machine of the org to drop it, not just this one.</p>
+<h2>Run a command <span class="tip" data-tip="Same policy, block, approval, E2E and audit pipeline as POST /v1/exec. Interactive streaming stays in mach console." tabindex="0">?</span></h2>
+<div class="panel" id="exec-panel" data-mach-exec="{{.ExecJSON}}" data-mach-asset="{{.ExecAssetVersion}}">
+{{if .CanExec}}
+<form id="exec-form" method="post" action="/ui/exec">
+  <input type="hidden" name="machine" value="{{.Name}}">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Command
+    <input type="text" name="command" placeholder="uname -a" autocomplete="off" spellcheck="false" required>
+  </label>
+  <div class="exec-options">
+    <label>Timeout (seconds)
+      <input type="text" name="timeout" value="30" inputmode="numeric" autocomplete="off">
+    </label>
+    <label>Inject secrets <span class="tip" data-tip="Names only, comma separated. Values stay on the machine." tabindex="0">?</span>
+      <input type="text" name="inject_env" placeholder="optional" autocomplete="off" spellcheck="false">
+    </label>
+  </div>
+  <p class="row-actions"><button type="submit">Run command</button> <span id="exec-status" class="muted" role="status"></span></p>
+</form>
+<div id="exec-result" aria-live="polite">
+{{with .Exec}}
+<div class="exec-output">
+  {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+  {{if .Ran}}
+  <p><span class="badge {{if eq .ExitCode 0}}online{{else}}revoked{{end}}">exit {{.ExitCode}}</span></p>
+  {{if .Stdout}}<p class="snip-label">stdout</p><pre class="audit-snip">{{.Stdout}}</pre>{{end}}
+  {{if .Stderr}}<p class="snip-label">stderr</p><pre class="audit-snip">{{.Stderr}}</pre>{{end}}
+  {{if and (not .Stdout) (not .Stderr)}}<p class="muted">The command produced no output.</p>{{end}}
+  {{end}}
+</div>
+{{end}}
+</div>
+{{else}}
+<p class="muted">Your role on this org can read the machine but cannot run commands.</p>
+{{end}}
+</div>
+
+<h2>Secrets on this machine <span class="tip" data-tip="Names only. The last recorded placement; values stay on the machine." tabindex="0">?</span></h2>
 {{if not .Secrets}}
-  <p class="muted">No secret names are recorded for this machine.</p>
+  <p class="muted">No secret names recorded.</p>
 {{else}}
   <div class="table-scroll" role="region" aria-label="Secrets on this machine" tabindex="0">
   <table>
@@ -896,6 +1295,15 @@ and asks every reachable machine of the org to drop it, not just this one.</p>
   </div>
 {{end}}
 <div id="machine-secret-confirm"></div>
+<div id="help-machine" class="help-source" data-help-title="Machine" hidden>
+  <p>Details the agent reported about itself, plus the control plane's recorded state and secrets placement.</p>
+  <ul>
+    <li><strong>Block</strong> stops command dispatch while the agent stays connected. <strong>Revoke</strong> tells the agent to retire and reserves its name and key; only a revoked machine may re-enroll under the same name. <strong>Delete</strong> removes the row and frees the name.</li>
+    <li><strong>Run a command</strong> is one-shot exec. With E2E on it seals the command and output in your browser; output appears when the command finishes. Use <code>mach console</code> for an interactive stream.</li>
+    <li><strong>Secrets</strong> are listed as names only. A value lives in the machine's own store; the control plane records placement from a push or the machine's announcement. Delete asks every reachable machine of the org to drop it.</li>
+    <li><strong>Purge audit</strong> erases this machine's command history and revokes it; it needs the machine name typed.</li>
+  </ul>
+</div>
 </div>
 {{end}}`
 
@@ -927,6 +1335,7 @@ const machineDeleteConfirmSource = `{{define "machinedeleteconfirm"}}
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <label>Type <code>{{.Name}}</code> to confirm
       <input type="text" name="confirm_name" autocomplete="off" autofocus></label>
+    <label class="check"><input type="checkbox" name="purge_audit" value="1"> Also purge this machine's audit history</label>
     <p class="row-actions">
       <button class="btn-primary" type="submit">Delete permanently</button>
       <button type="button" hx-get="/ui/confirm/clear" hx-target="#machine-confirm"
@@ -943,9 +1352,7 @@ const machineDeleteConfirmSource = `{{define "machinedeleteconfirm"}}
 const machineSecretDeleteConfirmSource = `{{define "machinesecretdeleteconfirm"}}
 <div class="panel">
   <p>Delete <code>{{.Name}}</code> from org <code>{{.Org}}</code>?</p>
-  <p class="muted">The registry row goes away and every reachable machine of
-  this org is told to drop it; one that is offline keeps its value until it
-  reconnects or the box is cleaned.</p>
+  <p class="muted">Every reachable machine is told to drop it; an offline machine keeps it until reconnect.</p>
   <form method="post" action="/ui/secrets/delete" hx-post="/ui/secrets/delete" hx-target="#machine-main" hx-swap="outerHTML">
     <input type="hidden" name="org" value="{{.Org}}">
     <input type="hidden" name="name" value="{{.Name}}">
@@ -970,9 +1377,7 @@ const machineSecretDeleteConfirmSource = `{{define "machinesecretdeleteconfirm"}
 const machineSecretDeleteConfirmPageSource = `{{define "machinesecretdeleteconfirmpage"}}
 <div class="panel">
   <p>Delete <code>{{.Name}}</code> from org <code>{{.Org}}</code>?</p>
-  <p class="muted">The registry row goes away and every reachable machine of
-  this org is told to drop it; one that is offline keeps its value until it
-  reconnects or the box is cleaned.</p>
+  <p class="muted">Every reachable machine is told to drop it; an offline machine keeps it until reconnect.</p>
   <form method="post" action="/ui/secrets/delete">
     <input type="hidden" name="org" value="{{.Org}}">
     <input type="hidden" name="name" value="{{.Name}}">
@@ -1011,7 +1416,8 @@ var uiTmpl = template.Must(template.New("ui").Parse(
 	fleetInnerSource + fleetSource + fleetActionSource + deleteConfirmSource + deleteConfirmPageSource + confirmClearedSource +
 		approvalsSource + approvalsActionSource +
 		orgsSource + orgsActionSource + orgE2ESource + orgE2EActionSource +
-		memberSource + secretsSource + secretsActionSource + secretDeleteConfirmSource + secretDeleteConfirmPageSource +
+		memberSource + memberActionSource + auditSource + approvalsHistorySource + approvalsHistoryActionSource +
+		secretsSource + secretsActionSource + secretDeleteConfirmSource + secretDeleteConfirmPageSource +
 		machineSource + machineActionSource + machineDeleteConfirmSource +
 		machineSecretDeleteConfirmSource + machineSecretDeleteConfirmPageSource +
 		loginFailedSource + uiErrorSource + uiErrorPageSource + noticeOOBSource))
