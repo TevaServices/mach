@@ -63,6 +63,9 @@ fail()  { FAIL=$((FAIL+1)); printf '  FAIL: %s\n' "$*"; }
 check() { # check <desc> <cond exit code>
   if [[ "$2" -eq 0 ]]; then ok "$1"; else fail "$1"; fi
 }
+# e2e exercises the installed-client paths with a temp binary; the state-dir
+# marker is what a package/formula/container install places there.
+installed_state() { mkdir -p "$1"; printf 'e2e\n' > "$1/.installed"; }
 
 step "build"
 # The browser-seal wasm is a gitignored build artifact that mach-server
@@ -216,11 +219,37 @@ MACH_DB="$DB" "$WORKDIR/mach-server" revoke-api-key never-existed >/dev/null 2>&
 [[ "$CODE" -ne 0 ]]; check "revoking an unknown name errors" $?
 
 step "api-key enrollment (org-prefixed)"
+installed_state "$WORKDIR/agent1"
 MACH_STATE_DIR="$WORKDIR/agent1" "$WORKDIR/mach" register \
   --server "$BASE" --api-key "$ENROLL_KEY" --name "$ORG-test-01" >/dev/null 2>&1
 check "enrolled as $ORG-test-01" $?
+# Silent fleet enrollment: the same headless path from environment variables
+# alone, with stdin closed — no prompt, no guard, no QR.
+installed_state "$WORKDIR/agent-silent"
+MACH_STATE_DIR="$WORKDIR/agent-silent" MACH_SERVER="$BASE" \
+MACH_API_KEY="$ENROLL_KEY" MACH_NAME="$ORG-silent-01" \
+  "$WORKDIR/mach" register </dev/null >/dev/null 2>&1
+check "environment-only enroll works silently with stdin closed" $?
+# The standalone binary (no installer marker) may not turn itself into a
+# permanent client; it is limited to bare `mach`'s temporary session.
+OUT=$(MACH_STATE_DIR="$WORKDIR/agent-standalone" MACH_SERVER="$BASE" \
+  MACH_API_KEY="$ENROLL_KEY" MACH_NAME="$ORG-standalone-01" \
+  "$WORKDIR/mach" register </dev/null 2>&1)
+[[ $? -ne 0 && "$OUT" == *"standalone binary"* && "$OUT" == *"installed client"* ]]
+check "standalone binary refuses permanent enrollment" $?
+[[ ! -e "$WORKDIR/agent-standalone/config.json" ]]
+check "refused standalone enrollment wrote no config" $?
+# A downloaded binary must not compete with an installed mach on PATH.
+INSTALLED_PATH_DIR="$WORKDIR/installed-path"
+mkdir -p "$INSTALLED_PATH_DIR"
+printf '#!/bin/sh\nexit 0\n' > "$INSTALLED_PATH_DIR/mach"
+chmod +x "$INSTALLED_PATH_DIR/mach"
+OUT=$(PATH="$INSTALLED_PATH_DIR:$PATH" "$WORKDIR/mach" version 2>&1)
+[[ $? -ne 0 && "$OUT" == *"installed mach client"* && "$OUT" == *"downloaded binary"* ]]
+check "downloaded binary refuses when another mach is on PATH" $?
 
 step "non-org-prefixed name rejected"
+installed_state "$WORKDIR/agent2"
 MACH_STATE_DIR="$WORKDIR/agent2" "$WORKDIR/mach" register \
   --server "$BASE" --api-key "$ENROLL_KEY" --name test-nope >/dev/null 2>&1
 [[ $? -ne 0 ]]; check "bad name rejected" $?
@@ -792,7 +821,8 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/console/stream?machine=$
 [[ "$CODE" == "403" ]]; check "readonly key cannot open a stream" $?
 
 step "challenge code lockout (QR flow)"
-MACH_STATE_DIR="$WORKDIR/agent3" "$WORKDIR/mach" register --server "$BASE" --org "$ORG" \
+installed_state "$WORKDIR/agent3"
+MACH_STATE_DIR="$WORKDIR/agent3" "$WORKDIR/mach" register --server "$BASE" \
   >"$WORKDIR/qr.log" 2>&1 &
 QR_PID=$!
 TOKEN=""
@@ -837,6 +867,7 @@ step "re-enrollment after revocation: a revoked machine returns, an active one i
 # and the name and key stay reserved, but enrolling again revives the machine.
 # (This check used to assert the opposite. The change is deliberate — it is what
 # makes "revoke" recoverable without handing out the delete power.)
+installed_state "$WORKDIR/agent4"
 MACH_STATE_DIR="$WORKDIR/agent4" "$WORKDIR/mach" register \
   --server "$BASE" --api-key "$ENROLL_KEY" --name "$ORG-test-02" >/dev/null 2>&1
 check "a revoked machine re-enrolls with a fresh key" $?
@@ -851,6 +882,7 @@ check "the revived machine runs commands again" $?
 # The counterweight, and the reason the revive is guarded in SQL: an ACTIVELY
 # enrolled machine's name must not be takeable by an enrollment. Without this,
 # a typo would displace a working agent.
+installed_state "$WORKDIR/agent-displace"
 MACH_STATE_DIR="$WORKDIR/agent-displace" "$WORKDIR/mach" register \
   --server "$BASE" --api-key "$ENROLL_KEY" --name "$MACHINE" >/dev/null 2>&1
 [[ $? -ne 0 ]]; check "an active machine's name cannot be taken over" $?
@@ -867,7 +899,7 @@ TMP_STATE="$WORKDIR/agent-tmp"
 # The social-engineering guard (#23) blocks at start; ENTER (a fifo held open,
 # then one newline) is what a person who means it presses.
 rm -f "$WORKDIR/agent-tmp.in"; mkfifo "$WORKDIR/agent-tmp.in"
-(exec 3>"$WORKDIR/agent-tmp.in"; printf '\n\n\n' >&3; sleep 30) &
+(exec 3>"$WORKDIR/agent-tmp.in"; printf '\n' >&3; sleep 30) &
 MACH_SERVER="$BASE" MACH_ORG="$ORG" MACH_STATE_DIR="$TMP_STATE" \
   "$WORKDIR/mach" <"$WORKDIR/agent-tmp.in" >"$WORKDIR/agent-tmp.log" 2>&1 &
 TMP_PID=$!
@@ -887,25 +919,42 @@ done
 TMP_CODE=$(grep -oE '[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}' "$WORKDIR/agent-tmp.log" | head -1)
 [[ -n "$TMP_CODE" ]]; check "temporary session printed its challenge code" $?
 # The temporary session's FIRST output is the warning a person must confirm
-# (#23): before any prompt for a control plane URL or org prefix.
+# (#23): before any prompt for a server URL.
 GUARD=$(head -n 1 "$WORKDIR/agent-tmp.log")
 [[ "$GUARD" == *"WARNING: This command will enroll this machine as a temporary target."* ]]
 check "the temporary session's first line is the social-engineering warning" $?
 HEAD=$(head -n 4 "$WORKDIR/agent-tmp.log")
 [[ "$HEAD" == *"personally know and trust"* ]]; check "the warning names who the decision belongs to" $?
-GUARD_PROMPTS=$(grep -c 'Control plane URL' "$WORKDIR/agent-tmp.log")
-[[ "$GUARD_PROMPTS" -eq 1 ]]; check "the warning precedes the control-plane prompt" $?
-OUT=$(cat "$WORKDIR/agent-tmp.log" 2>&1)
-[[ "$OUT" == *"TEMPORARY session"* ]]; check "plain mach announces that it is temporary" $?
+GUARD_PROMPTS=$(grep -c 'Server URL:' "$WORKDIR/agent-tmp.log")
+[[ "$GUARD_PROMPTS" -eq 0 ]]; check "MACH_SERVER is used without prompting for a URL" $?
 
-# The QR carries the org and a machine name suggested from this host's hostname,
-# so the phone has only the challenge code left to type. The URL is checked as
-# *printed*, which is also the text an operator reads off the console.
+# Without MACH_SERVER, the one prompt is for the server URL, and it comes after
+# the guard. Feed the guard's ENTER and then the URL; only the QR matters here.
+rm -f "$WORKDIR/agent-prompt.in"; mkfifo "$WORKDIR/agent-prompt.in"
+(exec 3>"$WORKDIR/agent-prompt.in"; printf '\n%s\n' "$BASE" >&3; sleep 10) &
+MACH_ORG="$ORG" MACH_STATE_DIR="$TMP_STATE" \
+  "$WORKDIR/mach" <"$WORKDIR/agent-prompt.in" >"$WORKDIR/agent-prompt.log" 2>&1 &
+PROMPT_PID=$!
+PROMPT_TOKEN=""
+for i in $(seq 1 30); do
+  PROMPT_TOKEN=$(grep -oE '/pair/[a-f0-9]{64}' "$WORKDIR/agent-prompt.log" | head -1 | cut -d/ -f3)
+  [[ -n "$PROMPT_TOKEN" ]] && break
+  sleep 0.3
+done
+kill -TERM "$PROMPT_PID" 2>/dev/null
+wait "$PROMPT_PID" 2>/dev/null
+OUT=$(cat "$WORKDIR/agent-prompt.log" 2>&1)
+[[ -n "$PROMPT_TOKEN" && "$OUT" == *"Server URL:"* && "$OUT" == *"personally know and trust"* ]]
+check "without MACH_SERVER, the warning precedes the server URL prompt" $?
+rm -f "$WORKDIR/agent-prompt.in"
+
+# The QR suggests a machine name from this host's hostname but never an org:
+# the org is chosen on the enrollment page, not on this machine's console.
+# The URL is checked as *printed*, which is also the text an operator reads.
 ORG_LC=$(printf '%s' "$ORG" | tr '[:upper:]' '[:lower:]')
 QR_URL=$(grep -oE '/pair/[a-f0-9]{64}\?[^ "]*' "$WORKDIR/agent-tmp.log" | head -1)
-# Both parameters, in whatever order url.Values.Encode() sorted them.
-[[ "$QR_URL" == *"org=$ORG_LC"* && "$QR_URL" == *"name="* ]]
-check "the QR URL carries the pre-filled org and machine name" $?
+[[ "$QR_URL" == *"name="* && "$QR_URL" != *"org="* ]]
+check "the QR suggests a machine name and leaves the org to the pair page" $?
 # The code must NOT be in it: it is the one thing that keeps a photograph of the
 # QR useless, and the whole pre-fill feature is downstream of that staying true.
 [[ -n "$QR_URL" && "$QR_URL" != *"$TMP_CODE"* ]]
@@ -919,7 +968,7 @@ QR_NAME=$(printf '%s' "$QR_URL" | sed -n 's/.*[?&]name=\([^&]*\).*/\1/p')
 [[ -n "$QR_NAME" ]]; check "the QR suggests a usable machine name" $?
 OUT=$(curl -sS "$BASE$QR_URL" 2>&1)
 [[ "$OUT" == *"value=\"$QR_NAME\""* ]]; check "the pair page shows the agent's own suggestion unchanged" $?
-[[ "$OUT" == *"<option value=\"$ORG_LC\" selected>"* ]]; check "the pair page pre-fills the org in a dropdown" $?
+[[ "$OUT" == *"<option value=\"$ORG_LC\""* ]]; check "the pair page offers the org to choose" $?
 [[ "$OUT" == *"suggested by the"* ]]; check "and says where the suggestion came from" $?
 # An unconfigured org in the query string is dropped rather than pre-selected:
 # the dropdown only offers orgs that exist, so showing one it cannot offer would
@@ -934,6 +983,8 @@ sleep 3
 OUT=$(curl -sS "$BASE/v1/machines" -H "Authorization: Bearer $ADMIN_KEY" 2>&1)
 [[ "$OUT" == *"$TMP_NAME"* ]]; check "the temporary session enrolled" $?
 [[ "$OUT" == *'"temporary":true'* ]]; check "and the control plane recorded it as temporary" $?
+OUT=$(cat "$WORKDIR/agent-tmp.log" 2>&1)
+[[ "$OUT" == *"Press Ctrl-C to stop"* ]]; check "plain mach tells the user Ctrl-C ends the session" $?
 
 # A temporary session says what is being done to its machine. The operator is
 # watching this console — it is the whole mode — and without the trace, commands
@@ -969,7 +1020,7 @@ OUT=$(cat "$WORKDIR/agent-tmp.log" 2>&1)
 # And the next run takes that name straight back over — no revoke, no delete,
 # which is the whole point of recording it as temporary.
 rm -f "$WORKDIR/agent-tmp2.in"; mkfifo "$WORKDIR/agent-tmp2.in"
-(exec 3>"$WORKDIR/agent-tmp2.in"; printf '\n\n\n' >&3; sleep 30) &
+(exec 3>"$WORKDIR/agent-tmp2.in"; printf '\n' >&3; sleep 30) &
 MACH_SERVER="$BASE" MACH_ORG="$ORG" MACH_STATE_DIR="$TMP_STATE" \
   "$WORKDIR/mach" <"$WORKDIR/agent-tmp2.in" >"$WORKDIR/agent-tmp2.log" 2>&1 &
 TMP2_PID=$!
@@ -989,6 +1040,35 @@ OUT=$(curl -sS "$BASE/v1/machines" -H "Authorization: Bearer $ADMIN_KEY" 2>&1)
 kill -TERM "$TMP2_PID" 2>/dev/null
 wait "$TMP2_PID" 2>/dev/null
 rm -f "$WORKDIR/agent-tmp.in" "$WORKDIR/agent-tmp2.in"
+
+# Installed-but-unenrolled client: bare `mach` runs the same short QR flow as
+# the temporary session, saves the permanent enrollment, and exits.
+rm -f "$WORKDIR/agent-manual.in"; mkfifo "$WORKDIR/agent-manual.in"
+installed_state "$WORKDIR/agent-manual"
+(exec 3>"$WORKDIR/agent-manual.in"; printf '\n' >&3; sleep 30) &
+MACH_SERVER="$BASE" MACH_STATE_DIR="$WORKDIR/agent-manual" \
+  "$WORKDIR/mach" <"$WORKDIR/agent-manual.in" >"$WORKDIR/agent-manual.log" 2>&1 &
+MANUAL_PID=$!
+MANUAL_TOKEN=""
+for i in $(seq 1 30); do
+  MANUAL_TOKEN=$(grep -oE '/pair/[a-f0-9]{64}' "$WORKDIR/agent-manual.log" | head -1 | cut -d/ -f3)
+  [[ -n "$MANUAL_TOKEN" ]] && break
+  sleep 0.3
+done
+MANUAL_CODE=$(grep -oE '[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}' "$WORKDIR/agent-manual.log" | head -1)
+[[ -n "$MANUAL_TOKEN" && -n "$MANUAL_CODE" ]]
+check "installed client manual enroll published a pairing and code" $?
+curl -s -o /dev/null -X POST "$BASE/pair/$MANUAL_TOKEN" \
+  --data "code=$MANUAL_CODE&org=$ORG&name=manual-01&approve=1"
+for i in $(seq 1 30); do
+  kill -0 "$MANUAL_PID" 2>/dev/null || break
+  sleep 0.3
+done
+wait "$MANUAL_PID" 2>/dev/null
+OUT=$(cat "$WORKDIR/agent-manual.log" 2>&1)
+[[ "$OUT" == *"Enrolled as \"$ORG-manual-01\""* && -f "$WORKDIR/agent-manual/config.json" ]]
+check "bare mach on an installed client enrolls permanently and exits" $?
+rm -f "$WORKDIR/agent-manual.in"
 
 # An installed host must not get a second identity from someone typing `mach` at
 # its console. (agent1 is the state dir of the installed agent above.)
@@ -1026,6 +1106,7 @@ printf '\0' >>"$WORKDIR/mach-tampered"
 MACH_DB="$DB" "$WORKDIR/mach-server" verify-attestation "$ATT" "$WORKDIR/mach-tampered" >/dev/null 2>&1
 [[ $? -ne 0 ]]; check "tampered binary rejected" $?
 
+installed_state "$WORKDIR/agent5"
 MACH_STATE_DIR="$WORKDIR/agent5" "$WORKDIR/mach" register \
   --server "$BASE" --api-key "$ENROLL_KEY" --name "$ORG-test-03" >/dev/null 2>&1
 MACHINE3="$ORG-test-03"
@@ -1182,6 +1263,7 @@ UI_ADMIN=$(MACH_DB="$UI_DB" MACH_ORG="$ORG" "$WORKDIR/mach-server" add-api-key u
 # assumed: the assertion below is that its log shows ONE connect for the whole
 # block, which a reconnect would break.
 UI_MACHINE="$ORG-ui-01"
+installed_state "$WORKDIR/agent-ui"
 MACH_STATE_DIR="$WORKDIR/agent-ui" "$WORKDIR/mach" register --server "$UI_BASE" \
   --api-key "$UI_ENROLL" --name "$UI_MACHINE" >/dev/null 2>&1
 MACH_STATE_DIR="$WORKDIR/agent-ui" "$WORKDIR/mach" run >"$WORKDIR/agent-ui.log" 2>&1 &

@@ -45,6 +45,10 @@ class Mach < Formula
 
   def install
     bin.install "mach"
+    # Installed-client marker: the standalone binary refuses permanent
+    # enrollment; the brew client may enroll and run as the service.
+    (var/"mach").mkpath
+    (var/"mach/.installed").write "homebrew\n"
   end
 
   service do

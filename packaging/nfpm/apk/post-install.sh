@@ -16,6 +16,9 @@
 # package too (see pre-install).
 
 install -d -o mach -g mach -m 0700 /var/lib/mach
+# Installed-client marker: the standalone binary refuses permanent enrollment.
+printf 'apk\n' > /var/lib/mach/.installed
+chmod 0644 /var/lib/mach/.installed
 rc-update add machd default 2>/dev/null || true
 if [ -f /var/lib/mach/config.json ]; then
     rc-service machd restart 2>/dev/null || :

@@ -309,6 +309,15 @@ This is `mach`: remote CLI access to registered machines, outbound-only
     goroutine that returns from `RunEphemeral`, never from the signal handler:
     the handler's print raced the exit, and lost.
 
+    A standalone downloaded binary must never turn itself into a permanent
+    client: `mach register` and `mach run` require the installers'
+    `<state dir>/.installed` marker (packages' postinstall scripts, the
+    Homebrew formula, the Windows service on start, the agent image's
+    entrypoint). Bare `mach` stays the temporary session. Do not add a flag
+    or env var that lets a standalone binary bypass this gate. A downloaded
+    copy also refuses to run at all when another `mach` is found on PATH or in
+    a package install location, so it cannot compete with the installed client.
+
     A temporary session also **traces every command it is asked to run**
     (`(*sessionCtl).announce`, called from `handleExec`/`handleSealedExec`/
     `handleStream`). It is the gate *and* the reason: this mode is watched at a
@@ -571,7 +580,7 @@ to run it, and for why the driver difference matters.
   then kills the second machine's agent mid-job and checks that the caller is
   told the connection dropped within seconds instead of waiting out the
   command.
-  Green = 258 checks.
+  Green = 265 checks.
 - **The service-registration properties live in the shipped packaging
   artifacts** (`cmd/mach/packaging_test.go`), not in agent code: since the
   packages took over service registration (#44 removed `mach install`), the

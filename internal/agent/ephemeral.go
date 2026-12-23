@@ -24,14 +24,48 @@ package agent
 
 import (
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/TevaServices/mach/internal/protocol"
 )
+
+// quietEphemeralLogs keeps the temporary-session console to what the operator
+// needs. The shared agent logs routine configuration and connection lines for
+// a service journal; in this watched-at-a-terminal mode they are noise, while
+// warnings and errors still surface.
+func quietEphemeralLogs() {
+	log.SetFlags(0)
+	log.SetPrefix("mach: ")
+	log.SetOutput(ephemeralLogFilter{os.Stderr})
+}
+
+type ephemeralLogFilter struct{ w io.Writer }
+
+func (f ephemeralLogFilter) Write(p []byte) (int, error) {
+	line := string(p)
+	if strings.Contains(line, "agent: local exec policy") &&
+		!strings.Contains(line, "ignored ") && !strings.Contains(line, "cannot read") {
+		return len(p), nil
+	}
+	for _, noisy := range []string{
+		"agent: connected to ",
+		"agent: fleet exec policy ",
+		"agent: dropped privileges to ",
+		"agent: control plane acknowledged ",
+	} {
+		if strings.Contains(line, noisy) {
+			return len(p), nil
+		}
+	}
+	return f.w.Write(p)
+}
 
 // sessionCtl carries what a temporary session needs to end cleanly: the live
 // connection, so an interrupt can tell the control plane to retire this machine,
@@ -207,9 +241,8 @@ func (c *sessionCtl) retiredEnrollment() bool {
 // It never returns except on a terminal frame or an interrupt: the reconnect loop
 // is the same one the installed agent uses, because a temporary session should
 // still survive a control-plane restart rather than dropping on the first blip.
-func RunEphemeral(server, org string) error {
-	fmt.Println("mach: TEMPORARY session — nothing is written to disk.")
-	fmt.Println("      Ctrl-C ends it and retires this enrollment; running `mach` again enrolls afresh.")
+func RunEphemeral(server string) error {
+	quietEphemeralLogs()
 
 	id, err := NewIdentity()
 	if err != nil {
@@ -221,7 +254,8 @@ func RunEphemeral(server, org string) error {
 	}
 	// temporary=true is recorded on the enrollment, and is what lets this session
 	// come back under the same name after an exit that never got to retire it.
-	cfg, err := registerQRCore(server, org, id, e2eKey, true)
+	// The org is chosen on the enrollment page, not on this machine's console.
+	cfg, err := registerQRCore(server, "", id, e2eKey, true)
 	if err != nil {
 		return err
 	}
@@ -257,8 +291,7 @@ func RunEphemeral(server, org string) error {
 		ctl.shutDown()
 	}()
 
-	fmt.Println()
-	fmt.Printf("Holding the live connection as %q. Ctrl-C to end this session.\n", cfg.Name)
+	fmt.Printf("Connected as %q. Press Ctrl-C to stop.\n", cfg.Name)
 
 	err = serveLoop(cfg, id, e2eKey, ctl)
 	if ctl.stopped() {
@@ -275,16 +308,12 @@ func RunEphemeral(server, org string) error {
 // thing this mode leaves behind — the enrollment on the control plane — because
 // the operator will otherwise meet it as a name conflict next time.
 func printSessionEnded(name string, retired bool) {
-	fmt.Println()
-	fmt.Println("mach: temporary session ended — nothing was written to disk.")
 	if retired {
-		fmt.Printf("      Retired this enrollment: %q is now revoked on the control plane.\n", name)
-		fmt.Println("      Running `mach` again takes that name straight back over.")
+		fmt.Println("Session ended. Retired this enrollment.")
 		return
 	}
 	// The frame had nowhere to go — the session was between connections. Say so,
 	// and say why it does not matter: this is exactly what the temporary marking
 	// exists for.
-	fmt.Printf("      Could not reach the control plane to retire %q; it stays as a\n", name)
-	fmt.Println("      temporary enrollment, which the next `mach` here takes over directly.")
+	fmt.Printf("Session ended. Could not retire %q; the next `mach` takes it over.\n", name)
 }

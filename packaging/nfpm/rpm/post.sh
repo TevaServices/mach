@@ -15,6 +15,11 @@
 # stop, and the suite pins that the supervisor never restarts a clean
 # exit. Same rule as the deb scripts; see the deb postinst comment.
 
+# Installed-client marker (the standalone binary may only run a temporary
+# session; the packaged client may enroll permanently and run as the service).
+printf 'rpm\n' > /var/lib/mach/.installed || :
+chmod 0644 /var/lib/mach/.installed || :
+
 systemctl daemon-reload || :
 systemctl enable machd.service || :
 if [ -f /var/lib/mach/config.json ]; then

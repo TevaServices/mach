@@ -59,6 +59,9 @@
     <ComponentGroup Id="MachComponents">
       <Component Directory="INSTALLFOLDER" Id="MachExe" Guid="*">
         <File Id="MachExeFile" Source="$(var.MachExeSource)" KeyPath="yes" />
+        <!-- Put the installed CLI on PATH so `mach` works from any new shell. -->
+        <Environment Id="MachPath" Name="PATH" Value="[INSTALLFOLDER]"
+                     Part="last" Action="set" System="yes" />
         <!-- Service registration is native Windows Installer (the
              ServiceInstall/ServiceControl tables), not a custom action:
              msiexec installs, stops, upgrades and removes the SCM entry
