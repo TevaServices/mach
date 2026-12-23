@@ -258,6 +258,23 @@ func (s *uiSessionStore) delete(token string) {
 	s.mu.Unlock()
 }
 
+// deleteByEmail drops every live session for one identity. Called when a
+// membership binding is removed: a removed operator's existing cookie would
+// otherwise keep its sign-in snapshot of powers until the 12-hour TTL ends.
+func (s *uiSessionStore) deleteByEmail(email string) int {
+	want := strings.ToLower(strings.TrimSpace(email))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for k, sess := range s.m {
+		if strings.ToLower(strings.TrimSpace(sess.Ident.Email)) == want {
+			delete(s.m, k)
+			n++
+		}
+	}
+	return n
+}
+
 // sweepLocked drops expired sessions. Called on create, so an idle control plane
 // does no work for a store nobody is using.
 func (s *uiSessionStore) sweepLocked(now time.Time) {
@@ -334,7 +351,9 @@ var uiNotices = map[string]string{
 	"blocked":                "Machine blocked. It stays connected, but no commands will be dispatched to it until you unblock it.",
 	"unblocked":              "Machine unblocked. Commands can be dispatched to it again.",
 	"revoked":                "Machine revoked. Its agent has been told to retire, its key can never re-enroll, and its name stays reserved.",
+	"revokedpurged":          "Machine revoked and its audit history purged. Its agent has been told to retire, its key can never re-enroll, and its name stays reserved.",
 	"deleted":                "Machine deleted. Its name and key are free to enroll again.",
+	"deletedpurged":          "Machine deleted and its audit history purged. Its name and key are free to enroll again.",
 	"orgadded":               "Org added. Machines may now enroll under that prefix.",
 	"orgremoved":             "Org removed. Existing machines keep working; new enrollment under that prefix stops.",
 	"e2eset":                 "E2E setting updated for that org.",
@@ -344,6 +363,12 @@ var uiNotices = map[string]string{
 	"approvaldenied":         "Approval denied. The command stays refused.",
 	"secretspushed":          "Secret pushed. The value traveled sealed end-to-end; this control plane cannot read it.",
 	"secretdeleted":          "Secret deleted from this org's registry.",
+	"keycreated":             "API key created. Copy the secret now — it is shown only once and this control plane stores only a hash.",
+	"keyrevoked":             "API key revoked. It stops authenticating immediately; the row is kept.",
+	"memberadded":            "Member added. They take effect at that identity's next sign-in.",
+	"memberremoved":          "Member removed. Any existing UI sessions for that identity were ended.",
+	"superadminadded":        "Superadmin added.",
+	"superadminremoved":      "Superadmin removed. Any existing UI sessions for that identity were ended.",
 }
 
 func uiNoticeText(code string) string { return uiNotices[code] }

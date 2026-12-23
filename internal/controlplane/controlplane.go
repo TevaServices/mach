@@ -159,36 +159,9 @@ func AddAPIKey(name, scopes, org string) (key, storedName, storedScopes, storedO
 		return "", "", "", "", err
 	}
 	defer st.Close()
-	switch strings.TrimSpace(scopes) {
-	case "enroll":
-		scopes = "enroll"
-	case "readonly":
-		scopes = "readonly"
-	case "*", "all", "admin", "exec":
-		scopes = "exec:*"
-	default:
-		// allowlist form: exec:m1|m2|m3 (per-machine)
-		if !strings.HasPrefix(scopes, "exec:") {
-			return "", "", "", "", fmt.Errorf("scopes must be one of: enroll | readonly | exec:* | exec:<m1>|<m2>")
-		}
-		// An empty allowlist would create a key that can never exec; that
-		// is always a mistake (usually a truncated machine list).
-		if strings.TrimSpace(strings.TrimPrefix(scopes, "exec:")) == "" {
-			return "", "", "", "", fmt.Errorf("exec: allowlist is empty — list machines (exec:<m1>|<m2>) or use exec:*")
-		}
-		// A literal `*` *among* machine names is refused rather than stored.
-		// `exec:web|*` is always a typo for `exec:*`: no machine is named `*`,
-		// so the key could exec on nothing real — while the control plane's
-		// admin check read the entry as "all machines" and handed it
-		// block/revoke/delete over the fleet. `exec:*` on its own is the way to
-		// say every machine, and it is not affected by this.
-		if allow := strings.TrimSpace(strings.TrimPrefix(scopes, "exec:")); allow != "*" {
-			for _, m := range strings.Split(allow, "|") {
-				if strings.TrimSpace(m) == "*" {
-					return "", "", "", "", fmt.Errorf("`*` is not a machine name — use exec:* for every machine, or list real names (exec:<m1>|<m2>)")
-				}
-			}
-		}
+	scopes, err = server.NormalizeAPIKeyScopes(scopes)
+	if err != nil {
+		return "", "", "", "", err
 	}
 	// Tenancy: a key belongs to one org — the tenant it can see and act
 	// within. An omitted --org binds to the primary org, which is what every
@@ -202,8 +175,11 @@ func AddAPIKey(name, scopes, org string) (key, storedName, storedScopes, storedO
 	if !store.ValidOrgLabel(org) {
 		return "", "", "", "", fmt.Errorf("%q is not a valid org label", org)
 	}
-	storedName = strings.ToLower(strings.TrimSpace(name))
-	key = "mach_" + store.RandToken(24) // 192-bit server-generated secret
+	storedName, err = server.NormalizeAPIKeyName(name)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	key = server.NewAPIKeySecret() // 192-bit server-generated secret
 	if err := st.CreateAPIKey(storedName, key, scopes, org); err != nil {
 		return "", "", "", "", err
 	}

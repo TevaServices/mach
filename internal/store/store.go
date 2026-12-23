@@ -868,6 +868,31 @@ func (s *Store) RevokeAPIKey(name string) (ok bool, err error) {
 	return true, nil
 }
 
+// RevokeAPIKeyForOrg is RevokeAPIKey scoped to one tenant. The web UI's org
+// admin may only retire a key that belongs to their own org: key names are
+// not globally unique (the schema never made them so), so a revoke by name
+// alone could silently disable another tenant's identically-named key.
+func (s *Store) RevokeAPIKeyForOrg(org, name string) (ok bool, err error) {
+	org = strings.ToLower(strings.TrimSpace(org))
+	name = strings.ToLower(strings.TrimSpace(name))
+	res, err := s.exec(`UPDATE api_keys SET revoked=1 WHERE name=? AND org=?`, name, org)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		var exists int
+		if e := s.queryRow(`SELECT COUNT(*) FROM api_keys WHERE name=? AND org=?`, name, org).Scan(&exists); e != nil || exists == 0 {
+			return false, fmt.Errorf("%w: %q", ErrUnknownAPIKey, name)
+		}
+		return true, nil
+	}
+	if n == 0 {
+		return false, fmt.Errorf("%w: %q", ErrUnknownAPIKey, name)
+	}
+	return true, nil
+}
+
 // ---- orgs ----
 
 // Org is a configured org prefix. Pinned means it came from the environment

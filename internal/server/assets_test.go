@@ -75,6 +75,7 @@ func TestAssetVersionIsADigestOfTheAssets(t *testing.T) {
 	all = append(all, mustAsset("static/app.js")...)
 	all = append(all, uiCSSBytes...)
 	all = append(all, mustAsset("static/secrets.js")...)
+	all = append(all, mustAsset("static/exec.js")...)
 	all = append(all, mustAsset("static/wasm_exec.js")...)
 	all = append(all, mustAsset("static/mach-seal.wasm")...)
 	sum := sha256.Sum256(all)
@@ -105,13 +106,13 @@ func TestTheSealWasmIsAWasmBinary(t *testing.T) {
 	// the magic and still break the page, so pin the exported names the
 	// secrets page binds to — they live in the wasm's export section.
 	found := 0
-	for _, name := range []string{"machSeal", "machFingerprint"} {
+	for _, name := range []string{"machSeal", "machFingerprint", "machSealExec", "machOpenExec"} {
 		if strings.Contains(string(b), name) {
 			found++
 		}
 	}
-	if found != 2 {
-		t.Fatalf("mach-seal.wasm does not carry the machSeal/machFingerprint exports the page calls; was it built from cmd/_uiseal?")
+	if found != 4 {
+		t.Fatalf("mach-seal.wasm does not carry the machSeal/machFingerprint/machSealExec/machOpenExec exports the pages call; was it built from cmd/_uiseal?")
 	}
 }
 

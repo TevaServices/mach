@@ -18,7 +18,7 @@ import (
 	"encoding/hex"
 )
 
-//go:embed static/htmx.min.js static/app.js static/ui.css static/secrets.js static/wasm_exec.js static/mach-seal.wasm
+//go:embed static/htmx.min.js static/app.js static/ui.css static/secrets.js static/exec.js static/wasm_exec.js static/mach-seal.wasm
 var staticFiles embed.FS
 
 // mustAsset reads an embedded asset, panicking if it is missing.
@@ -66,7 +66,7 @@ var assetVersion = func() string {
 	h := sha256.New()
 	for _, name := range []string{
 		"static/htmx.min.js", "static/app.js", "static/ui.css",
-		"static/secrets.js", "static/wasm_exec.js", "static/mach-seal.wasm",
+		"static/secrets.js", "static/exec.js", "static/wasm_exec.js", "static/mach-seal.wasm",
 	} {
 		h.Write(mustAsset(name))
 	}

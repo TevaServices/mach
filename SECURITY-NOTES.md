@@ -456,10 +456,10 @@ the winget manifest's InstallerSha256), verified by the consuming tool.
    prefix enrollable. `MACH_OIDC_ALLOWED_DOMAINS` is the knob; with it unset, the
    issuer's registration policy *is* the authorization model, and the control
    plane says so at startup rather than leaving it to be discovered.
-10. **The UI relaxes the CSP on three pages, and that is a real widening.**
+10. **The UI relaxes the CSP on its script pages, and that is a real widening.**
     `/ui/*` and the public enrollment page need `script-src 'self'` for the
-    vendored htmx and the copy button. The secrets page needs one keyword
-    more — `script-src 'self' 'wasm-unsafe-eval'` — because it compiles
+    vendored htmx and the copy button. The secrets and machine pages need one
+    keyword more — `script-src 'self' 'wasm-unsafe-eval'` — because they compile
     WebAssembly (the browser-side seal), which every browser gates behind
     that keyword; the keyword allows wasm compilation and nothing else (JS
     eval stays blocked, and every page that does not compile wasm keeps the

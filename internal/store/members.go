@@ -32,7 +32,10 @@ const (
 
 // superOrg is the org column value of a superadmin row: a wildcard, because
 // a superadmin is a member of every org by construction rather than by row.
-const superOrg = "*"
+// Exported so admin surfaces can address the wildcard without spelling it.
+const SuperOrg = "*"
+
+const superOrg = SuperOrg
 
 // ValidMemberRole reports whether role is one the store will record.
 // Exported because the minting surfaces — the CLI and the web UI — must ask

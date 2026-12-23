@@ -50,13 +50,14 @@ func uiHeaders(w http.ResponseWriter) {
 // uiCSPDefault is every page's policy, and the secrets page's starting point.
 const uiCSPDefault = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'"
 
-// uiCSPWasm is the secrets page's policy: the same policy plus the
-// 'wasm-unsafe-eval' keyword for script-src, which lets the browser compile
-// WebAssembly WITHOUT also letting JavaScript eval past this policy. The
-// keyword exists precisely for this: every browser gates wasm compilation
-// behind it (or behind the much wider 'unsafe-eval'), and a page that
-// compiles no wasm never needs it — which is why the default stays the
-// stricter of the two and only this one page's response relaxes it.
+// uiCSPWasm is the policy for the two pages that compile the browser seal
+// wasm (secrets for pushes, machine details for sealed exec): the default
+// policy plus the 'wasm-unsafe-eval' keyword for script-src, which lets the
+// browser compile WebAssembly WITHOUT also letting JavaScript eval past this
+// policy. The keyword exists precisely for this: every browser gates wasm
+// compilation behind it (or behind the much wider 'unsafe-eval'), and a page
+// that compiles no wasm never needs it — which is why the default stays the
+// stricter of the two and only those pages relax it.
 const uiCSPWasm = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; form-action 'self'"
 
 // sameSiteRequest is the same defense-in-depth test the pair page applies to its
@@ -211,8 +212,14 @@ func (s *Server) handleUIOrgs(w http.ResponseWriter, r *http.Request, sess uiSes
 		s.uiFail(w, r, http.StatusInternalServerError, "The database could not be read. Nothing was changed.")
 		return
 	}
-	notice := uiNoticeText(r.URL.Query().Get("n"))
-	s.renderPage(w, http.StatusOK, sess, notice, "Orgs", uiTmpl, "orgs", orgsData{Rows: rows, CSRF: sess.CSRF})
+	noticeCode := r.URL.Query().Get("n")
+	notice := uiNoticeText(noticeCode)
+	data, err := s.orgsViewData(sess, rows, notice)
+	if err != nil {
+		s.uiFail(w, r, http.StatusInternalServerError, "The database could not be read. Nothing was changed.")
+		return
+	}
+	s.renderPage(w, http.StatusOK, sess, notice, "Orgs", uiTmpl, "orgs", data)
 }
 
 func (s *Server) handleUIOrgMember(w http.ResponseWriter, r *http.Request, sess uiSession) {
@@ -235,7 +242,9 @@ func (s *Server) handleUIOrgMember(w http.ResponseWriter, r *http.Request, sess 
 		return
 	}
 	data.CSRF = sess.CSRF
-	s.renderPage(w, http.StatusOK, sess, "", "Org "+org, uiTmpl, "orgmember", data)
+	notice := uiNoticeText(r.URL.Query().Get("n"))
+	data.Notice = notice
+	s.renderPage(w, http.StatusOK, sess, notice, "Org "+org, uiTmpl, "orgmember", data)
 }
 
 // ---- machine actions ----
@@ -284,19 +293,32 @@ func (s *Server) handleUIRevoke(w http.ResponseWriter, r *http.Request, sess uiS
 	if !s.uiMayTouchMachineRow(w, r, sess, m) {
 		return
 	}
-	// No purge_audit from the UI: erasing another machine's command history stays
-	// an explicit CLI act, exactly as it is for delete.
-	if err := s.revokeMachine(name, false); err != nil {
+	// Purging audit history is destructive and irreversible, so the UI asks
+	// for the machine name to be typed when purge_audit is set — the same rule
+	// delete uses, and the API's optional purge_audit field is still the one
+	// server method (revokeMachine) behind both.
+	purge := r.PostFormValue("purge_audit") == "1"
+	if purge && r.PostFormValue("confirm_name") != name {
+		s.uiFail(w, r, http.StatusBadRequest, "Type the machine name to confirm purging its audit history.")
+		return
+	}
+	if err := s.revokeMachine(name, purge); err != nil {
 		s.uiFail(w, r, http.StatusInternalServerError, "The database could not be read. Nothing was changed.")
 		return
 	}
-	s.auditUIAction(name, "revoke", sess.Ident, "revoked via the web UI — name and key stay reserved")
-	s.logf("ui: machine revoked: %q (by %q)", name, sess.Ident.Subject)
+	notice := "revoked"
+	if purge {
+		notice = "revokedpurged"
+	}
+	if !purge {
+		s.auditUIAction(name, "revoke", sess.Ident, "revoked via the web UI — name and key stay reserved")
+	}
+	s.logf("ui: machine revoked: %q (purge_audit=%v, by %q)", name, purge, sess.Ident.Subject)
 	if id, ok := machineViewID(r); ok {
-		s.machineRefreshOrRedirect(w, r, sess, id, "revoked")
+		s.machineRefreshOrRedirect(w, r, sess, id, notice)
 		return
 	}
-	s.refreshOrRedirect(w, r, sess, "revoked")
+	s.refreshOrRedirect(w, r, sess, notice)
 }
 
 func (s *Server) handleUIDelete(w http.ResponseWriter, r *http.Request, sess uiSession) {
@@ -346,19 +368,31 @@ func (s *Server) handleUIDelete(w http.ResponseWriter, r *http.Request, sess uiS
 		s.uiFail(w, r, http.StatusInternalServerError, "The database could not be read. Nothing was changed.")
 		return
 	}
+	purge := r.PostFormValue("purge_audit") == "1"
+	if purge {
+		if err := s.st.RemoveMachineAudit(name); err != nil {
+			s.logf("ui: audit purge failed for deleted machine %q: %v", name, err)
+		}
+	}
+	notice := "deleted"
+	if purge {
+		notice = "deletedpurged"
+	}
 	// Audited after the row is gone, deliberately: audit has no foreign key to
-	// machines and DeleteMachine keeps the trail, so "who deleted this" stays
-	// discoverable through /v1/audit?machine=<name>.
-	s.auditUIAction(name, "delete machine", sess.Ident, "deleted via the web UI — name and key freed")
-	s.logf("ui: machine deleted: %q (by %q) — name and key are free to re-enroll", name, sess.Ident.Subject)
+	// machines, so "who deleted this" stays discoverable through
+	// /v1/audit?machine=<name> unless the operator explicitly purged it.
+	if !purge {
+		s.auditUIAction(name, "delete machine", sess.Ident, "deleted via the web UI — name and key freed")
+	}
+	s.logf("ui: machine deleted: %q (purge_audit=%v, by %q) — name and key are free to re-enroll", name, purge, sess.Ident.Subject)
 	if fromMachine {
 		// The machine page no longer exists: both paths land on the fleet with
 		// the same notice. htmx follows HX-Redirect instead of swapping a
 		// fragment into a page whose machine is gone.
-		redirectToFleet(w, r, "deleted")
+		redirectToFleet(w, r, notice)
 		return
 	}
-	s.refreshOrRedirect(w, r, sess, "deleted")
+	s.refreshOrRedirect(w, r, sess, notice)
 }
 
 // redirectToFleet sends the browser to the fleet listing after an action that
@@ -605,6 +639,7 @@ var knownStaticFiles = map[string]string{
 	"app.js":         "text/javascript; charset=utf-8",
 	"ui.css":         "text/css; charset=utf-8",
 	"secrets.js":     "text/javascript; charset=utf-8",
+	"exec.js":        "text/javascript; charset=utf-8",
 	"wasm_exec.js":   "text/javascript; charset=utf-8",
 	"mach-seal.wasm": "application/wasm",
 }
