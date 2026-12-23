@@ -401,6 +401,10 @@ mint_keys() {
 enroll_agent() {
 	[ -f "$AGENT_DIR/config.json" ] && { log "this host is already enrolled"; return 0; }
 	log "enrolling this host as $(machine_name)"
+	mkdir -p "$AGENT_DIR"
+	# The playground simulates an installed client (it runs a plain daemon,
+	# but the state-dir contract is the package's).
+	printf 'localdev\n' > "$AGENT_DIR/.installed"
 	if ! MACH_STATE_DIR="$AGENT_DIR" "$BIN_MACH" register \
 		--server "$BASE" --api-key "$(cat "$KEYS_DIR/agent.key")" \
 		--org "$ORG" --name "$(machine_name)" >>"$DIR/enroll.log" 2>&1; then
@@ -510,6 +514,7 @@ cmd_enroll() {
 	fi
 	ensure_playground
 	mkdir -p "$AGENT_DIR"
+	printf 'localdev\n' > "$AGENT_DIR/.installed"
 	# The host comes from the running control plane's own record, so this cannot
 	# describe a different address than the one actually bound. Saying so before
 	# the QR is printed keeps the two together at the moment they matter.

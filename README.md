@@ -28,9 +28,12 @@ the control plane is the only publicly reachable component.
 mach
 ```
 
-with no arguments. If it isn't enrolled yet, it prints the QR → you scan,
-compare the challenge code, approve, name it — and then holds the live
-connection right there in that console.
+with no arguments (or `mach --server mach.example.com` / `MACH_SERVER=…`).
+It asks for the control-plane URL if neither a flag nor the environment
+supplied one — a bare hostname works, and is treated as `https://`. If it
+isn't enrolled yet, it prints the QR and challenge code → you scan, type the
+code on your phone, approve, and the live connection is held right there in
+that console until you press Ctrl-C.
 
 Bare `mach` is a **temporary session**: it keeps the identity key, the E2E key
 and the config in memory and writes nothing, so Ctrl-C ends it and running
@@ -71,10 +74,11 @@ Explicit subcommands:
 A machine's output goes to stdout verbatim; mach's own messages go to stderr
 with a `mach: ` prefix, so a script never has to guess which is which.
 
-Advanced flags still exist for automation (`mach register --api-key K --name N`,
-`mach run`), but nothing *requires* them. Everything on the
-control plane — API keys, revocation, release attestations —
-lives in the separate `mach-server` binary, which is what runs in the container.
+Permanent agents come from the installed client (the OS package/Homebrew/MSI
+or agent container image): the standalone binary is temporary-only and refuses
+`mach register` / `mach run`. Everything on the control plane — API keys,
+revocation, release attestations — lives in the separate `mach-server` binary,
+which is what runs in the container.
 
 ## Cross-platform behavior
 
@@ -90,6 +94,10 @@ lives in the separate `mach-server` binary, which is what runs in the container.
   `~/.mach` under the user profile on every other platform — on Windows
   literally `%USERPROFILE%\.mach`, and for the MSI's LocalSystem service the
   service account's own profile (the enrollment docs name the path).
+- **Permanent vs temporary:** the installers place an `.installed` marker in
+  the service's state dir. Only a client with that marker may enroll
+  permanently or run the daemon; a standalone downloaded binary refuses both
+  and stays limited to bare `mach`'s temporary session.
 - **Updates are the distribution points' job.** The control plane does not
   push agent binaries (that whole channel — and the signed-manifest,
   anti-rollback and attestation-gating machinery it carried — was removed):
@@ -111,38 +119,72 @@ person at the machine.
 
 | Platform | Install | Then |
 |---|---|---|
-| Debian/Ubuntu (apt) | from the package repo (see below) — the packages are also attached to each GitHub Release | enroll + start via systemd |
-| Fedora/RHEL (dnf) | same | same |
-| Alpine (apk) | same | same (OpenRC instead of systemd) |
-| macOS / Linuxbrew | `brew install tevaservices/mach/mach` | `brew services start mach` |
-| Windows | `winget install TevaServices.mach` (MSI installs the `machd` Windows service) | the service runs immediately, waiting; enroll next |
+| Debian/Ubuntu (apt) | from the package repo (see below) — the packages are also attached to each GitHub Release | `sudo mach` |
+| Fedora/RHEL (dnf) | same | `sudo mach` |
+| Alpine (apk) | same | `sudo mach` |
+| macOS / Linuxbrew | `brew install tevaservices/mach/mach` | `mach` |
+| Windows | `winget install TevaServices.mach` (MSI installs the `machd` Windows service) | `mach` (elevated PowerShell) |
 
-Enrollment is unchanged and works the same on every platform: run `mach` on
-the machine (QR enrollment, temporary session), or headlessly with a key
-(see below). For the permanent service on Linux, enroll **as the service
-account** so the state files it needs end up owned by it:
+The installed `mach` is on PATH (`/usr/bin` on Linux, Homebrew's `bin`, and the
+MSI adds `Program Files\mach` to the system PATH). A standalone downloaded copy
+detects an installed `mach` on PATH or in its package location and refuses to
+run, directing you to the installed client instead.
+
+Permanent enrollment is only available from the installed client (the
+standalone downloaded binary refuses `mach register`). There are two enrollment
+modes for an installed client — **manual QR** and **automated API key**:
+
+### Manual enrollment (QR + challenge code)
+
+On an installed-but-unenrolled client, run `mach` exactly like a temporary
+session — it finds the installed state dir itself, asks for the server URL only
+if `--server`/`MACH_SERVER` didn't supply it, prints the QR and code, then saves
+the enrollment and starts the service:
 
 ```bash
-sudo -u mach mach register --server https://… --api-key KEY --name web-01
-sudo systemctl start machd        # Fedora/RHEL/Debian/Ubuntu
-sudo rc-service machd start      # Alpine (OpenRC)
+sudo mach                         # Linux (packages run the service as `mach`)
+mach                              # macOS / Linuxbrew
+mach                              # Windows (elevated PowerShell)
 ```
 
-On Windows the MSI's service runs as LocalSystem and its state dir is that
-account's profile (enrollment needs the same dir — an elevated PowerShell):
+Optionally pass the server on the command line:
+`sudo mach --server https://mach.example.com` (or set `MACH_SERVER`).
+Scan the QR, enter the code on the pairing page, choose the org and machine
+name there, and approve. The Linux systemd/OpenRC service or macOS brew service
+is started for you; on Windows the already-running MSI service picks the
+enrollment up within 30 seconds.
 
-```powershell
-$state = "$env:windir\System32\config\systemprofile\.mach"
-$env:MACH_STATE_DIR = $state
-mach register --server https://… --api-key KEY --name web-01 --state-dir $state
-# nothing else: the service is already running and polling; it picks the
-# enrollment up within 30 seconds
+### Automated enrollment (API key, no prompts, no QR)
+
+Flags (installed client only; starts the service too):
+
+```bash
+sudo mach register --server https://mach.example.com --api-key KEY --name web-01
+# --api-key - reads the key from stdin instead of argv
 ```
 
-(`mach run` runs the daemon by hand anywhere. The supervisors keep
-restart-on-failure — exit 0 always means stop: a revoked machine's agent
-retires itself and stays retired, and the Windows service idles unenrolled
-instead of failing its own install.)
+Environment variables (no prompts, stdin closed — suitable for
+configuration-management fleet deployment):
+
+```bash
+MACH_SERVER=https://mach.example.com \
+MACH_API_KEY="$(cat /run/secrets/mach-enroll-key)" \
+MACH_NAME=web-01 \
+sudo mach register </dev/null
+```
+
+On Windows the same command works in elevated PowerShell; on macOS use `mach`
+without `sudo` (the brew service runs as you). The agent container image does
+this automatically on first start from `MACH_SERVER`, `MACH_API_KEY` and
+`MACH_NAME` in its `/data` volume.
+
+Keys are created on the control plane (`mach-server add-api-key <name> <scopes>`);
+the secret is generated server-side and printed once. The org is carried by the
+enroll-scoped key (or inferred from the org-prefixed `--name` for an older
+unbound key); `--state-dir`/`MACH_STATE_DIR` selects the directory the packaged
+service reads. The supervisors keep restart-on-failure — exit 0 always means
+stop: a revoked machine's agent retires itself and stays retired, and the
+Windows service idles unenrolled instead of failing its own install.
 
 **Linux package repositories** are synced from GitHub Releases to
 **dist.mach.teva.services** (GitHub Pages, deployed by the release
@@ -154,14 +196,14 @@ rpm  https://dist.mach.teva.services/rpm/  (gpgcheck=0 today; signed once a rele
 apk  https://dist.mach.teva.services/apk/  (add with --allow-untrusted until signing lands)
 ```
 
-**QR (interactive):** `mach` on the new machine prints a QR whose URL points
-at the **control plane** (the phone never needs to reach the agent), plus a
-challenge code *not* embedded in the QR. Scan, compare codes, approve, name
-the machine — the agent finishes enrollment over its own outbound connection.
-
-**API key (headless):** `mach register --server https://… --api-key KEY --name web-01`.
-Keys are created on the control plane (`mach-server add-api-key <name> <scopes>`);
-the secret is generated server-side and printed once.
+**Temporary session (standalone binary):** bare `mach` asks for the
+control-plane URL (unless `--server` or `MACH_SERVER` provided it), prints a QR
+whose URL points at the **control plane** (the phone never needs to reach the
+agent), plus a challenge code *not* embedded in the QR. Scan it, enter the code
+on your phone, choose the org/name and approve — the machine is available until
+you press Ctrl-C. Nothing is written to disk, and the enrollment retires on
+exit. The standalone binary cannot register itself permanently; install the
+client to keep an agent across reboots.
 
 ## Running the control plane (Docker)
 

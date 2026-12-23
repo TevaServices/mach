@@ -112,6 +112,13 @@ func serviceMain(stateDir string) {
 		fmt.Fprintln(os.Stderr, "     run `mach run` for the interactive daemon")
 		os.Exit(2)
 	}
+	// An SCM-started machd is an installed client: mark the service's state
+	// dir before it starts waiting for enrollment, so the later `mach register`
+	// (a separate process) is allowed to write the permanent enrollment here.
+	if err := MarkInstalled(stateDir); err != nil {
+		fmt.Fprintln(os.Stderr, "mach: service: cannot mark state dir installed: "+err.Error())
+		os.Exit(1)
+	}
 	if err := svc.Run(ServiceName, &serviceHandler{stateDir: stateDir}); err != nil {
 		fmt.Fprintln(os.Stderr, "mach: service: "+err.Error())
 		os.Exit(1)

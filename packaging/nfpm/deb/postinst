@@ -29,6 +29,11 @@ fi
 # agent key and E2E key live here).
 install -d -o mach -g mach -m 0700 /var/lib/mach
 
+# Installed-client marker: the standalone binary refuses permanent enrollment
+# and daemon operation, so only a packaged install can become a permanent agent.
+printf 'deb\n' > /var/lib/mach/.installed
+chmod 0644 /var/lib/mach/.installed
+
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     systemctl enable machd.service

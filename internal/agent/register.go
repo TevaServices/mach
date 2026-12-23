@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/TevaServices/mach/internal/protocol"
+	"github.com/TevaServices/mach/internal/serverurl"
 	"github.com/TevaServices/mach/internal/version"
 	"github.com/skip2/go-qrcode"
 )
@@ -154,7 +155,6 @@ func RegisterQR(server, org, stateDir string) (*Config, error) {
 	if err := SaveConfig(stateDir, cfg); err != nil {
 		return nil, err
 	}
-	fmt.Println("Run the agent with:  mach run   (survive reboots via the distribution package's service)")
 	return cfg, nil
 }
 
@@ -163,6 +163,7 @@ func RegisterQR(server, org, stateDir string) (*Config, error) {
 // session enroll with an in-memory identity: it calls this and never reaches
 // SaveConfig, so nothing it learns outlives the process.
 func registerQRCore(server, org string, id *Identity, e2eKey *E2EKeyPair, temporary bool) (*Config, error) {
+	server = serverurl.Normalize(server)
 	warnInsecureServer(server)
 	start, err := postJSON2[protocol.PairStartResponse](server, "/v1/pair/start", protocol.PairStartReq{
 		PubKey: id.PubHex, PubE2E: e2eKey.PublicKeyHex(),
@@ -181,23 +182,12 @@ func registerQRCore(server, org string, id *Identity, e2eKey *E2EKeyPair, tempor
 		return nil, err
 	}
 
-	fmt.Println("==========================================================")
-	fmt.Println("mach agent enrollment")
-	fmt.Printf("  server:   %s\n", server)
-	fmt.Printf("  hostname: %s (%s/%s)  agent %s\n", hostname(), runtime.GOOS, runtime.GOARCH, version.Version)
-	fmt.Println()
-	fmt.Println("  1. Scan this QR with your phone (or open the URL):")
+	fmt.Println("Scan this QR code and enter the code on your phone:")
 	fmt.Println()
 	fmt.Println(qr.ToSmallString(false))
-	fmt.Printf("     %s\n", pairURL)
-	fmt.Println("  2. On the phone page, TYPE this machine's challenge code")
-	fmt.Printf("     (the page never shows it — read it here):  %s\n", bold(start.Code))
-	fmt.Println("     Its dashes are optional; the 12 characters are what matter.")
-	fmt.Println("  3. Approve. The page arrives with the org and a machine name")
-	fmt.Printf("     already filled in (%s-<hostname>); edit either if it is wrong.\n", org)
-	fmt.Println()
-	fmt.Println("Waiting for approval (this pairing expires in ~10 minutes; 5 wrong code attempts expire it)...")
-	fmt.Println("==========================================================")
+	fmt.Printf("Or open: %s\n", pairURL)
+	fmt.Printf("Code: %s\n", bold(start.Code))
+	fmt.Println("Waiting for approval...")
 
 	deadline := time.Now().Add(11 * time.Minute)
 	for {
@@ -239,7 +229,6 @@ approved:
 		return nil, fmt.Errorf("pair claim: %w", err)
 	}
 	cfg := &Config{Server: server, Name: claim.Machine, ServerKey: claim.ServerKey, Org: claim.Org}
-	fmt.Printf("Enrolled as machine %q (server key pinned).\n", cfg.Name)
 	return cfg, nil
 }
 
@@ -266,6 +255,7 @@ func RegisterAPIKey(server, apiKey, name, org, stateDir string) (*Config, error)
 // registerAPIKeyCore is registerAPIKey without the persistence, for the same
 // reason registerQRCore is split out.
 func registerAPIKeyCore(server, apiKey, name, org string, id *Identity, e2eKey *E2EKeyPair, temporary bool) (*Config, error) {
+	server = serverurl.Normalize(server)
 	warnInsecureServer(server) // the API key itself crosses the wire here
 	resp, err := postJSON2[struct {
 		OK        string `json:"ok"`
@@ -281,6 +271,5 @@ func registerAPIKeyCore(server, apiKey, name, org string, id *Identity, e2eKey *
 		return nil, err
 	}
 	cfg := &Config{Server: server, Name: resp.Machine, ServerKey: resp.ServerKey, Org: resp.Org}
-	fmt.Printf("Enrolled as machine %q via API key.\n", cfg.Name)
 	return cfg, nil
 }

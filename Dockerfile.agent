@@ -74,6 +74,9 @@ if [ "$#" -gt 0 ]; then
 fi
 STATE_DIR="${MACH_STATE_DIR:-/data}"
 export MACH_STATE_DIR="$STATE_DIR"
+# The agent image is an installed client (it runs the daemon itself); mark
+# its state volume so the standalone-vs-installed gate allows register/run.
+printf 'container\n' > "$STATE_DIR/.installed"
 
 # An existing config is the record that this container has an enrollment it
 # should reconnect to, not re-enroll: enrollment mints a new identity, and a

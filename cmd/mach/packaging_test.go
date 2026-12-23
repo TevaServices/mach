@@ -136,6 +136,7 @@ func TestDebPostinstEnablesAndRestartsUnlessRetired(t *testing.T) {
 		// the machine, #41).
 		"/var/lib/mach/config.json",
 		"ExecMainStatus",
+		"/var/lib/mach/.installed",
 	)
 	mustContain(t, s, "deb postinst", "systemctl restart machd.service")
 	mustNotContain(t, s, "deb postinst", "systemctl start", "enable --now", "/run/machd.was-running")
@@ -203,6 +204,7 @@ func TestRpmScriptletsLifecycle(t *testing.T) {
 	// last exit, exactly like the deb postinst — a retired machine's agent
 	// (clean exit 0) stays stopped.
 	mustContain(t, post, "rpm post", "/var/lib/mach/config.json")
+	mustContain(t, post, "rpm post", "/var/lib/mach/.installed")
 	mustContain(t, post, "rpm post", "ExecMainStatus")
 	mustContain(t, post, "rpm post", "systemctl restart machd.service")
 	mustNotContain(t, post, "rpm post", "systemctl start", "/run/machd.was-running")
@@ -245,6 +247,7 @@ func TestApkShipsOpenRCWithoutUnconditionalRestart(t *testing.T) {
 	// unconditional rc-service start would respawn a retired machine's
 	// agent, and exit 0 must mean stop (invariant 22).
 	mustContain(t, post, "apk post-install", "[ -f /var/lib/mach/config.json ]")
+	mustContain(t, post, "apk post-install", "/var/lib/mach/.installed")
 	mustContain(t, post, "apk post-install", "rc-service machd restart")
 	mustNotContain(t, post, "apk post-install", "rc-service machd start")
 }
@@ -283,6 +286,7 @@ func TestBrewTemplateServiceKeepsFailureOnlyRestart(t *testing.T) {
 		"keep_alive successful_exit: false",
 		"service do",
 		"MACH_STATE_DIR",
+		"(var/\"mach/.installed\").write",
 		"system \"#{bin}/mach\", \"version\"", // test block: the formula validates itself
 	)
 	mustNotContain(t, s, "mach.rb.tmpl", "keep_alive true", "__VER__\n  ")
@@ -314,6 +318,7 @@ func TestWixRegistersTheMachdService(t *testing.T) {
 		`Arguments="service"`,
 		`Start="auto"`,
 		`Remove="uninstall"`,
+		`<Environment Id="MachPath" Name="PATH" Value="[INSTALLFOLDER]"`,
 	)
 	// Restart on FAILURE only: restart actions present, and no unconditional
 	// or interval-based rescheduling that would respawn a clean exit.

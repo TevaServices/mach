@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/TevaServices/mach/internal/serverurl"
 	"golang.org/x/term"
 )
 
@@ -64,6 +65,7 @@ func FirstRunWizard() int {
 	if server == "" {
 		server = def
 	}
+	server = serverurl.Normalize(server)
 	if server == "" {
 		fmt.Fprintln(os.Stderr, "mach: a control plane URL is required (set MACH_SERVER to skip the prompt)")
 		return 2

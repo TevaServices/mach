@@ -49,9 +49,7 @@ func readLine() string {
 }
 
 const confirmText = `WARNING: This command will enroll this machine as a temporary target.
-ONLY continue if the person asking you to run this is someone you
-personally know and trust.
-
+Only continue if the person asking you to run this is someone you personally know and trust.
 Press ENTER to continue, or Ctrl-C to abort. `
 
 // confirmTrustedOrigin prints the warning and blocks until the operator

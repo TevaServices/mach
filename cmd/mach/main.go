@@ -13,13 +13,12 @@
 //
 // On a machine to be enrolled as a target:
 //
-//	mach                      → if not enrolled: QR enrollment, then the
-//	                            live connection held in this console
-//	                            (Ctrl-C stops it). The distribution
-//	                            packages register the OS service that re-runs
-//	                            it across reboots (`mach run` runs the daemon
-//	                            by hand).
-//	mach register [...]       → enrollment only
+//	mach                      → standalone: temporary QR session held in this
+//	                            console until Ctrl-C. Installed client: if
+//	                            unenrolled, QR-enroll permanently and start the
+//	                            service; if enrolled, refuses a second identity.
+//	mach register [...]       → installed client only: prompt-free enrollment
+//	                            (API key/env for automation, or QR)
 //
 // Nothing else is required: enrollment config, console config, and keys all
 // live in one state dir (~/.mach under the user profile; /var/lib/mach for
@@ -27,17 +26,44 @@
 package main
 
 import (
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
 
 	"github.com/TevaServices/mach/internal/agent"
 	"github.com/TevaServices/mach/internal/console"
+	"github.com/TevaServices/mach/internal/serverurl"
 )
 
 func main() {
 	args := os.Args[1:]
+
+	// A stray downloaded copy must not compete with the installed client on
+	// PATH (or a package's binary location).
+	if other := agent.OtherMachOnPath(); other != "" {
+		fmt.Fprintf(os.Stderr, "mach: an installed mach client is already available at %s\n", other)
+		fmt.Fprintln(os.Stderr, "     Run `mach` from your PATH instead of this downloaded binary.")
+		os.Exit(2)
+	}
+
+	// Flags on bare `mach` configure the temporary session. They are handled
+	// before the subcommand switch so `mach --server HOST` works straight from
+	// a downloaded binary.
+	if serverFlag, bare, err := parseBareFlags(args); bare {
+		if err == flag.ErrHelp {
+			usage()
+			return
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mach: "+err.Error())
+			os.Exit(2)
+		}
+		bootStrap(serverFlag)
+		return
+	}
 
 	// Explicit subcommands keep working everywhere. The interrupt guard is
 	// installed only for these: the bare path below runs the temporary session,
@@ -83,13 +109,32 @@ func main() {
 	}
 
 	// Plain `mach`: boot strap by context.
-	bootStrap()
+	bootStrap("")
+}
+
+// parseBareFlags recognizes `mach [--server URL]` as the temporary-session
+// invocation rather than an unknown subcommand. It reports bare=false when
+// the first argument is not a flag so subcommands keep their meaning.
+func parseBareFlags(args []string) (serverFlag string, bare bool, err error) {
+	if len(args) == 0 || !strings.HasPrefix(args[0], "-") {
+		return "", false, nil
+	}
+	fs := flag.NewFlagSet("mach", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	server := fs.String("server", "", "control plane URL or hostname")
+	if err := fs.Parse(args); err != nil {
+		return "", true, err
+	}
+	if fs.NArg() != 0 {
+		return "", true, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	return *server, true, nil
 }
 
 func usage() {
 	fmt.Fprint(os.Stderr, `mach — remote CLI access to registered machines (agent + console in one binary)
 
-On a machine to wire in:   mach            (enroll via QR, then hold the live connection)
+On a machine to wire in:   mach [--server HOST]   (installed: QR-enroll + start service; standalone: temporary session)
 Permanent (reboots):       the distribution package's service
 On an admin machine:       mach            (first run: setup wizard; then: live fleet status)
 Run commands:              mach exec <m> <cmd...>   |   mach exec <m> -- <argv>  (byte-exact)
@@ -103,7 +148,7 @@ The control plane is a separate binary: mach-server (runs in a container).
 `)
 }
 
-func bootStrap() {
+func bootStrap(serverFlag string) {
 	stateDir := agent.StateDir()
 
 	// Admin box (console configured: control plane URL + API key)?
@@ -113,10 +158,19 @@ func bootStrap() {
 		return
 	}
 
-	// Already installed on this host? Say so rather than starting a second,
-	// throwaway identity: an installed machine's enrollment is what its service
-	// runs on, and a temporary session here would be a different machine with a
-	// different name, competing for the same console.
+	// Installed client? It is the only client that may become a permanent
+	// agent. If already enrolled, refuse a second identity; if not enrolled
+	// yet, run the same short QR flow as the temporary session and then start
+	// the service.
+	installedDir, layout, installed := agent.DetectInstalled()
+	if installed && agent.IsEnrolled(installedDir) {
+		fmt.Fprintf(os.Stderr, "This host is already enrolled as a permanent agent (%s).\n", installedDir)
+		fmt.Fprintln(os.Stderr, "  mach run                 reconnect that agent")
+		fmt.Fprintln(os.Stderr, "  (keep it running across reboots: the distribution package's service)")
+		fmt.Fprintln(os.Stderr)
+		fmt.Fprintln(os.Stderr, "Delete the enrollment above if you want to enroll it again.")
+		os.Exit(2)
+	}
 	if agent.IsEnrolled(stateDir) {
 		fmt.Fprintf(os.Stderr, "This host is already enrolled as a permanent agent (%s).\n", stateDir)
 		fmt.Fprintln(os.Stderr, "  mach run                 reconnect that agent")
@@ -126,8 +180,33 @@ func bootStrap() {
 		fmt.Fprintln(os.Stderr, "second, separate machine. Delete the enrollment above if that is what you want.")
 		os.Exit(2)
 	}
+	if installed {
+		if err := agent.EnsureInstalledWritable(installedDir); err != nil {
+			fmt.Fprintln(os.Stderr, "mach: "+err.Error())
+			os.Exit(2)
+		}
+		if err := confirmTrustedOrigin(os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "mach: "+err.Error())
+			os.Exit(2)
+		}
+		cfg, err := agent.RegisterQR(resolveServerURL(serverFlag), "", installedDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mach: "+err.Error())
+			os.Exit(1)
+		}
+		if err := agent.FinishInstalledEnrollment(installedDir, layout); err != nil {
+			fmt.Fprintf(os.Stderr, "mach: enrolled as %q, but could not start the service: %v\n", cfg.Name, err)
+			os.Exit(1)
+		}
+		if layout == agent.LayoutNone {
+			fmt.Printf("Enrolled as %q.\n", cfg.Name)
+		} else {
+			fmt.Printf("Enrolled as %q. The machd service is running.\n", cfg.Name)
+		}
+		return
+	}
 
-	// Nothing installed: plain `mach` is a temporary session. It enrolls over
+	// Standalone binary: plain `mach` is a temporary session. It enrolls over
 	// QR (one URL prompt), holds the live connection, and keeps everything in
 	// memory — so Ctrl-C ends it and running `mach` again enrolls from scratch.
 	// Surviving reboots is the distribution package's service.
@@ -140,47 +219,28 @@ func bootStrap() {
 		fmt.Fprintln(os.Stderr, "mach: "+err.Error())
 		os.Exit(2)
 	}
-	if err := agent.RunEphemeral(promptServer(), promptOrg()); err != nil {
+	if err := agent.RunEphemeral(resolveServerURL(serverFlag)); err != nil {
 		fmt.Fprintln(os.Stderr, "mach: "+err.Error())
 		os.Exit(1)
 	}
 }
 
-// promptServer asks for the control-plane URL when it is not in the environment.
-// Same one-prompt UX as `mach register`, which the temporary session replaces.
-func promptServer() string {
-	if v := os.Getenv("MACH_SERVER"); v != "" {
-		fmt.Printf("Control plane URL [%s]: ", v)
-		if s := readLine(); s != "" {
-			return s
-		}
+// resolveServerURL uses the flag, then MACH_SERVER, and only asks when neither
+// supplied one. A bare hostname is normalized to https://.
+func resolveServerURL(flagValue string) string {
+	if v := serverurl.Normalize(flagValue); v != "" {
 		return v
 	}
-	fmt.Print("Control plane URL (e.g. https://mach.example.com): ")
-	s := readLine()
-	if s == "" {
-		fmt.Fprintln(os.Stderr, "mach: a control plane URL is required (set MACH_SERVER to skip the prompt)")
-		os.Exit(2)
-	}
-	return s
-}
-
-// promptOrg asks for the org prefix, defaulting to MACH_ORG.
-func promptOrg() string {
-	if v := os.Getenv("MACH_ORG"); v != "" {
-		fmt.Printf("Org prefix for machine names [%s]: ", v)
-		if s := readLine(); s != "" {
-			return s
-		}
+	if v := serverurl.Normalize(os.Getenv("MACH_SERVER")); v != "" {
 		return v
 	}
-	fmt.Print("Org prefix for machine names (e.g. bcross): ")
+	fmt.Print("Server URL: ")
 	s := readLine()
 	if s == "" {
-		fmt.Fprintln(os.Stderr, "mach: an org prefix is required (set MACH_ORG to skip the prompt)")
+		fmt.Fprintln(os.Stderr, "mach: a server URL is required (or set MACH_SERVER / pass --server)")
 		os.Exit(2)
 	}
-	return s
+	return serverurl.Normalize(s)
 }
 
 // consoleSecretsList implements `mach secrets list [machine]` against the

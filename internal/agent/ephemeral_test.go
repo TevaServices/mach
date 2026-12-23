@@ -265,6 +265,40 @@ func TestAnnounceIsSilentWithoutALiveTemporarySession(t *testing.T) {
 	}
 }
 
+// The temporary console drops routine agent-journal lines but keeps warnings
+// and errors, so a policy that could not be read is never silently hidden.
+func TestEphemeralLogFilter(t *testing.T) {
+	var out bytes.Buffer
+	f := ephemeralLogFilter{&out}
+	for _, line := range []string{
+		"agent: connected to https://s as \"x\" (control plane identity verified)\n",
+		"agent: local exec policy: none configured (x absent)\n",
+		"agent: fleet exec policy cleared\n",
+		"agent: control plane acknowledged 0 secret name(s)\n",
+	} {
+		if _, err := f.Write([]byte(line)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out.Len() != 0 {
+		t.Fatalf("routine info lines were not filtered: %q", out.String())
+	}
+	for _, line := range []string{
+		"agent: local exec policy from x: ignored 1 rule line(s)\n",
+		"agent: local exec policy: cannot read x\n",
+		"agent: installing fleet policy failed: bad\n",
+	} {
+		if _, err := f.Write([]byte(line)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []string{"ignored", "cannot read", "installing fleet policy failed"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("filter dropped a warning/error (%q): %q", want, out.String())
+		}
+	}
+}
+
 // The service's stop (sessionCtl.stop, service_windows.go) is the permanent
 // agent's shutdown: it ends the session like an interrupt does, WITHOUT the
 // retire frame (a stopped service is not a retired enrollment), and it must be

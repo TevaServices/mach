@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/TevaServices/mach/internal/serverurl"
 	"github.com/TevaServices/mach/internal/version"
 )
 
@@ -30,19 +31,31 @@ func Route(args []string) {
 	switch cmd {
 	case "register":
 		fs := flag.NewFlagSet("register", flag.ContinueOnError)
-		serverURL := fs.String("server", envOr("MACH_SERVER", ""), "control plane base URL (https://…)")
-		apiKey := fs.String("api-key", "", "enroll headlessly with an enroll-scoped API key (`-` reads it from stdin)")
-		name := fs.String("name", "", "machine name, org-prefixed: <org>-<machine>")
-		org := fs.String("org", envOr("MACH_ORG", ""), "org prefix (or MACH_ORG env; prompted if empty)")
+		serverURL := fs.String("server", envOr("MACH_SERVER", ""), "control plane base URL or hostname (or MACH_SERVER)")
+		apiKey := fs.String("api-key", envOr("MACH_API_KEY", ""), "enroll headlessly with an enroll-scoped API key (or MACH_API_KEY; `-` reads it from stdin)")
+		name := fs.String("name", envOr("MACH_NAME", ""), "machine name, org-prefixed: <org>-<machine> (or MACH_NAME)")
+		org := fs.String("org", envOr("MACH_ORG", ""), "optional org prefix suggestion for the QR prefill")
 		// The state dir the SERVICE will also read: on a machine installed
 		// through the MSI (Windows service) or by the Linux packages, the
-		// enrollment has to land in the directory the service account reads —
-		// `sudo -u mach` on Linux, an explicit dir here. Defaults to
-		// StateDir() unless given.
-		stateDirP := fs.String("state-dir", stateDir, "state directory the agent (and its service) read and write")
+		// enrollment has to land in the directory the service account reads.
+		// When not given explicitly, detect the installed client's own dir.
+		stateDirP := fs.String("state-dir", os.Getenv("MACH_STATE_DIR"), "state directory the agent (and its service) read and write")
 		_ = fs.Parse(args[1:])
+		layout := LayoutNone
 		if *stateDirP != "" {
 			stateDir = *stateDirP
+			requireInstalled(stateDir)
+			layout = LayoutFor(stateDir)
+		} else {
+			dir, l, ok := DetectInstalled()
+			if !ok {
+				requireInstalled(stateDir)
+			}
+			stateDir, layout = dir, l
+		}
+		if err := EnsureInstalledWritable(stateDir); err != nil {
+			fmt.Fprintln(os.Stderr, "mach: "+err.Error())
+			os.Exit(2)
 		}
 		if *serverURL == "" {
 			// Zero-parameter UX: ask once. (Env MACH_SERVER pre-fills/default.)
@@ -62,18 +75,12 @@ func Route(args []string) {
 				os.Exit(2)
 			}
 		}
-		// Infer org from an org-prefixed --name (e.g. bcross-test-01 → bcross).
+		*serverURL = serverurl.Normalize(*serverURL)
+		// Infer org from an org-prefixed --name (e.g. bcross-test-01 → bcross)
+		// for the interactive name prompt's example; the org itself is chosen
+		// on the enrollment page (QR) or carried by the enroll key (API key).
 		if *org == "" && strings.Contains(*name, "-") {
 			*org = strings.SplitN(*name, "-", 2)[0]
-		}
-		if *org == "" {
-			fmt.Print("Org prefix for machine names (e.g. bcross): ")
-			line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-			*org = strings.TrimSpace(line)
-			if *org == "" {
-				fmt.Fprintln(os.Stderr, "mach: an org prefix is required (pass --org/--name or set MACH_ORG)")
-				os.Exit(2)
-			}
 		}
 		// `--api-key -` reads the key from stdin. An enroll key on argv is in
 		// `ps` for every local user for the life of the process, and in the
@@ -97,7 +104,11 @@ func Route(args []string) {
 		switch {
 		case *apiKey != "":
 			if *name == "" {
-				fmt.Print("Machine name (org-prefixed, e.g. " + *org + "-web-1): ")
+				example := "bcross-web-1"
+				if *org != "" {
+					example = *org + "-web-1"
+				}
+				fmt.Print("Machine name (org-prefixed, e.g. " + example + "): ")
 				line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 				*name = strings.TrimSpace(line)
 			}
@@ -113,9 +124,25 @@ func Route(args []string) {
 			fmt.Fprintln(os.Stderr, "mach: "+err.Error())
 			os.Exit(1)
 		}
+		cfg, err := LoadConfig(stateDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mach: "+err.Error())
+			os.Exit(1)
+		}
+		if err := FinishInstalledEnrollment(stateDir, layout); err != nil {
+			fmt.Fprintf(os.Stderr, "mach: enrolled as %q, but could not start the service: %v\n", cfg.Name, err)
+			os.Exit(1)
+		}
+		if layout == LayoutNone {
+			fmt.Printf("Enrolled as %q.\n", cfg.Name)
+		} else {
+			fmt.Printf("Enrolled as %q. The machd service is running.\n", cfg.Name)
+		}
 
 	case "run":
-		if err := Run(stateDirFlag(stateDir, args[1:])); err != nil {
+		sd := stateDirFlag(stateDir, args[1:])
+		requireInstalled(sd)
+		if err := Run(sd); err != nil {
 			fmt.Fprintln(os.Stderr, "mach: "+err.Error())
 			os.Exit(1)
 		}
@@ -147,6 +174,20 @@ func stateDirFlag(def string, args []string) string {
 	return *p
 }
 
+// requireInstalled refuses permanent enrollment/daemon operation from a
+// standalone downloaded binary. The installed packages own the service that
+// runs the permanent agent; bare `mach` remains the temporary session.
+func requireInstalled(stateDir string) {
+	if IsInstalled(stateDir) {
+		return
+	}
+	fmt.Fprintln(os.Stderr, "mach: this is a standalone binary; permanent enrollment requires the installed client.")
+	fmt.Fprintln(os.Stderr, "     Install mach first (deb/rpm/apk, Homebrew, MSI, or the agent image),")
+	fmt.Fprintln(os.Stderr, "     then run `mach register` from the installed client.")
+	fmt.Fprintln(os.Stderr, "     For a temporary session without installing, just run `mach`.")
+	os.Exit(2)
+}
+
 // IsEnrolled reports whether this machine has completed enrollment.
 func IsEnrolled(stateDir string) bool {
 	cfg, err := LoadConfig(stateDir)
@@ -156,17 +197,16 @@ func IsEnrolled(stateDir string) bool {
 func usageAgent() {
 	fmt.Fprint(os.Stderr, `mach — agent commands (remote-connection binary)
 
-  mach register [--server URL] [--org ORG] [--state-dir DIR]
-                                                    enroll via QR (type challenge code on phone)
-  mach register --api-key K --name ORG-machine      enroll headlessly (enroll-scoped key)
-  mach run [--state-dir DIR]                        run the agent daemon (outbound-only connection)
+  mach register [--server URL]                      installed client: enroll via QR (org/name on pair page)
+  mach register --api-key K --name ORG-machine      installed client: enroll headlessly (enroll-scoped key)
+  mach run [--state-dir DIR]                        run the installed agent daemon (outbound-only connection)
   mach service [--state-dir DIR]                    (Windows) the installed service's entry point —
                                                     started by the SCM, not by hand (mach run = interactive)
   mach version
 
 Machine names are org-prefixed: <org>-<machine> (unique; conflicts error out).
 The control plane is a separate binary: mach-server (serve, add-api-key, revoke-machine).
-Environment: MACH_SERVER, MACH_ORG, MACH_STATE_DIR
+Environment: MACH_SERVER, MACH_API_KEY, MACH_NAME, MACH_STATE_DIR, MACH_ORG (optional QR prefill)
 
 Enrollment lands in the state dir the service will also read: on a packaged
 Linux install that is the service account's dir (run register as the service
